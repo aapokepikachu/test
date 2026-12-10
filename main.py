@@ -114,8 +114,11 @@ PROVIDERS = {
         lambda t: f"https://nekobot.xyz/api/image?type={t}",
         lambda d: d["message"] if d.get("success") else None,
     ),
-    "danbooru": (  # anonymous = max 2 tags, so no negative tags here; booru_pick filters instead
-        lambda t: f"https://danbooru.donmai.us/posts.json?tags=animated_gif+{t}&random=true&limit=20",
+    "danbooru": (  # anonymous = max 2 tags (random=true counts as a 3rd!), so random page instead
+        lambda t, page=None: (
+            f"https://danbooru.donmai.us/posts.json?tags=animated_gif+{t}&limit=20"
+            f"&page={page or random.randint(1, 10)}"
+        ),
         booru_pick,
     ),
     "gelbooru": (  # needs free API key (GELBOORU_*)
@@ -172,7 +175,7 @@ REACTIONS = {
     # ---- random pools (RedGifs search is loose, so these are NOT categorized)
     "hentai": [("danbooru", "sex"), ("danbooru", "fellatio"), ("danbooru", "yuri"), ("redgifs", "hentai")],
     "real": [  # couples only
-        ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"), ("redgifs", "cumshot"),
+        ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"), ("redgifs", "cumshot"), ("redgifs", "cum"),
         ("redgifs", "handjob"), ("redgifs", "doggystyle"), ("redgifs", "cowgirl"),
         ("redgifs", "creampie"), ("redgifs", "facial"), ("redgifs", "pov"),
         ("redgifs", "deepthroat"), ("redgifs", "missionary"),
@@ -372,8 +375,10 @@ async def fetch(src: Source) -> str | None:
                 link = await rg_pick(src.tag)
             else:
                 url_fn, pick = PROVIDERS[src.provider]
+                first_page = False
                 for attempt in range(2):
-                    async with http.get(url_fn(src.tag), auth=AUTH.get(src.provider)) as r:
+                    url = url_fn(src.tag, 1) if first_page else url_fn(src.tag)
+                    async with http.get(url, auth=AUTH.get(src.provider)) as r:
                         if r.status == 429 and attempt == 0:  # rate limited: wait once, retry
                             wait = float(r.headers.get("Retry-After", 2) or 2)
                             await asyncio.sleep(min(wait, 5))
@@ -381,7 +386,13 @@ async def fetch(src: Source) -> str | None:
                         if r.status != 200:
                             body = (await r.text())[:100].replace("\n", " ")
                             raise ValueError(f"HTTP {r.status} {body}")
-                        link = pick(await r.json(content_type=None))
+                        try:
+                            link = pick(await r.json(content_type=None))
+                        except ValueError as e:
+                            if "0 posts" in str(e) and attempt == 0 and src.provider == "danbooru":
+                                first_page = True  # random page was past the end -> use page 1
+                                continue
+                            raise
                     break
             await asyncio.sleep(SPACING.get(src.provider, 0))
         if not isinstance(link, str) or not link.startswith("http"):
