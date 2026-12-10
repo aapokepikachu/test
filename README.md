@@ -14,6 +14,7 @@ Telegram reaction GIF bot (NSFW) for a single group. aiogram 3 + aiohttp, webhoo
 ## Commands
 - `/react` lists live reactions
 - `/react <name>` sends a GIF (reply to someone to aim it)
+- `/react <name> @user` makes a sentence, e.g. `/react fuck @Zippo` -> "Zomm fucks Zippo"
 - `/react random`
 
 ## Deploy (Render)

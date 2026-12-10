@@ -54,44 +54,62 @@ PROVIDERS = {
         lambda t: f"https://api.purrbot.site/v2/img/nsfw/{t}/gif",
         lambda d: None if d.get("error") else d["link"],
     ),
-    "waifu.pics": (
-        lambda t: f"https://api.waifu.pics/nsfw/{t}",
+    "nekos.life": (
+        lambda t: f"https://nekos.life/api/v2/img/{t}",
         lambda d: d["url"],
     ),
     "nekobot": (
         lambda t: f"https://nekobot.xyz/api/image?type={t}",
         lambda d: d["message"] if d.get("success") else None,
     ),
-    "waifu.im": (
-        lambda t: f"https://api.waifu.im/search?included_tags={t}&is_nsfw=true&gif=true",
-        lambda d: d["images"][0]["url"],
-    ),
 }
 
 # reaction -> [(provider, tag), ...]. Same reaction in several APIs = several sources.
-# Anything that is dead or only returns static images is dropped by the health check.
+# Dead sources (and ones that only return static images) are dropped by the health check.
+# Removed: waifu.pics + waifu.im (domains no longer resolve).
 REACTIONS = {
     "fuck": [("purrbot", "fuck")],
-    "blowjob": [("purrbot", "blowjob"), ("waifu.pics", "blowjob"), ("waifu.im", "oral")],
-    "anal": [("purrbot", "anal"), ("nekobot", "anal")],
-    "cum": [("purrbot", "cum")],
-    "pussylick": [("purrbot", "pussylick")],
-    "solo": [("purrbot", "solo")],
+    "blowjob": [("purrbot", "blowjob"), ("nekos.life", "bj"), ("nekos.life", "blowjob")],
+    "anal": [("purrbot", "anal"), ("nekos.life", "anal")],
+    "cum": [("purrbot", "cum"), ("nekos.life", "cum")],
+    "pussylick": [("purrbot", "pussylick"), ("nekos.life", "kuni")],
+    "pussy": [("nekos.life", "pussy")],
+    "spank": [("nekos.life", "spank")],
+    "solo": [("purrbot", "solo"), ("nekos.life", "solog")],
     "solo_male": [("purrbot", "solo_male")],
     "threesome_fff": [("purrbot", "threesome_fff")],
     "threesome_ffm": [("purrbot", "threesome_ffm")],
     "threesome_mmf": [("purrbot", "threesome_mmf")],
-    "yuri": [("purrbot", "yuri")],
+    "yuri": [("purrbot", "yuri"), ("nekos.life", "les")],
     "yaoi": [("purrbot", "yaoi")],
-    "neko": [("purrbot", "neko"), ("waifu.pics", "neko")],
-    "paizuri": [("waifu.im", "paizuri"), ("nekobot", "paizuri")],
-    "hentai": [("nekobot", "hentai"), ("waifu.im", "hentai")],
-    "trap": [("waifu.pics", "trap")],
-    "waifu": [("waifu.pics", "waifu")],
+    "neko": [("purrbot", "neko"), ("nekos.life", "nsfw_neko_gif")],
+    "hentai": [("nekos.life", "Random_hentai_gif")],
+    "porn": [("nekobot", "pgif")],
 }
 ALIASES = {
     "bj": "blowjob", "sex": "fuck", "lick": "pussylick", "creampie": "cum",
-    "lesbian": "yuri", "gay": "yaoi", "3some": "threesome_ffm",
+    "lesbian": "yuri", "gay": "yaoi", "3some": "threesome_ffm", "smack": "spank",
+}
+
+# Caption sentences for `/react <name> <target>`. {a} = sender, {b} = target.
+VERBS = {
+    "fuck": "{a} fucks {b}",
+    "blowjob": "{a} gives {b} a blowjob",
+    "anal": "{a} fucks {b} in the ass",
+    "cum": "{a} cums on {b}",
+    "pussylick": "{a} licks {b}'s pussy",
+    "pussy": "{a} plays with {b}'s pussy",
+    "spank": "{a} spanks {b}",
+    "solo": "{a} gets off thinking about {b}",
+    "solo_male": "{a} gets off thinking about {b}",
+    "threesome_fff": "{a} pulls {b} into a threesome",
+    "threesome_ffm": "{a} pulls {b} into a threesome",
+    "threesome_mmf": "{a} pulls {b} into a threesome",
+    "yuri": "{a} and {b} go yuri",
+    "yaoi": "{a} and {b} go yaoi",
+    "neko": "{a} brings a neko for {b}",
+    "hentai": "{a} shows {b} some hentai",
+    "porn": "{a} shows {b} some porn",
 }
 
 
@@ -241,13 +259,13 @@ def reaction_list() -> str:
 
 @router.message(Command("react"))
 async def react(m: Message, command: CommandObject) -> None:
-    parts = (command.args or "").lower().split()
-    if not parts:
+    raw = (command.args or "").split()
+    if not raw:
         await m.reply(reaction_list())
         return
 
     live = live_reactions()
-    name = ALIASES.get(parts[0], parts[0])
+    name = ALIASES.get(raw[0].lower(), raw[0].lower())
     if name == "random" and live:
         name = random.choice(list(live))
     if name not in live:
@@ -256,7 +274,13 @@ async def react(m: Message, command: CommandObject) -> None:
 
     target = m.reply_to_message
     me = html.escape(m.from_user.full_name) if m.from_user else "Someone"
-    if target and target.from_user:
+    typed = " ".join(raw[1:]).strip().lstrip("@").strip()  # /react fuck @Zippo -> "Zippo"
+
+    anchor = target or m
+    if typed:
+        caption = VERBS.get(name, "{a} " + name + "s {b}").format(a=me, b=html.escape(typed))
+        anchor = m
+    elif target and target.from_user:
         caption = f"{me} → {name} → {html.escape(target.from_user.full_name)}"
     else:
         caption = f"{me} · {name}"
@@ -266,7 +290,7 @@ async def react(m: Message, command: CommandObject) -> None:
         if not link:
             break
         try:
-            send = (target or m).reply_animation if animated(link) else (target or m).reply_photo
+            send = anchor.reply_animation if animated(link) else anchor.reply_photo
             kw = {"animation": link} if animated(link) else {"photo": link}
             await send(**kw, caption=caption, has_spoiler=SPOILER)
             return
