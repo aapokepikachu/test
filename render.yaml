@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: trust-me-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: BOT_NAME
+        value: Trust Me
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_CHAT_ID
+        sync: false

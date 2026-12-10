@@ -1,0 +1,28 @@
+# Trust Me
+
+Telegram reaction GIF bot (NSFW) for a single group. aiogram 3 + aiohttp, webhook mode, built for Render free plan.
+
+## Env vars
+| Name | Required | Notes |
+|---|---|---|
+| BOT_TOKEN | yes | from @BotFather |
+| ALLOWED_CHAT_ID | yes | the one group the bot serves, e.g. -1001234567890 |
+| BOT_NAME | no | default "Trust Me" |
+| ANIMATED_ONLY | no | default true |
+| SPOILER | no | default true |
+
+## Commands
+- `/react` lists live reactions
+- `/react <name>` sends a GIF (reply to someone to aim it)
+- `/react random`
+
+## Deploy (Render)
+Free Web Service, build `pip install -r requirements.txt`, start `python main.py`, health check `/health`.
+Ping `/health` every 5 min (UptimeRobot) so the free plan does not sleep.
+
+## Local test
+```
+pip install -r requirements.txt
+BOT_TOKEN=... ALLOWED_CHAT_ID=... python main.py
+```
+Without a public URL the bot runs in polling mode.
