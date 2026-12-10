@@ -56,6 +56,12 @@ CACHE_SIZE = 3
 CACHE_TTL = 900  # seconds; signed links (redgifs) expire, so drop old prefetches
 HEALTH_EVERY = 1800  # seconds
 ANIM_EXT = (".gif", ".mp4", ".webm")
+DANBOORU_LOGIN = os.getenv("DANBOORU_LOGIN", "")
+DANBOORU_API_KEY = os.getenv("DANBOORU_API_KEY", "")
+GELBOORU_USER_ID = os.getenv("GELBOORU_USER_ID", "")
+GELBOORU_API_KEY = os.getenv("GELBOORU_API_KEY", "")
+RULE34_USER_ID = os.getenv("RULE34_USER_ID", "")
+RULE34_API_KEY = os.getenv("RULE34_API_KEY", "")
 PROXY_HOSTS = ("redgifs.com",)  # signed / hotlink-protected: bot downloads, then uploads
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 
@@ -72,18 +78,25 @@ BLOCKED_TAGS = {
 }
 
 
-def danbooru_pick(posts: list) -> str | None:
+def booru_pick(posts) -> str | None:
+    """Pick a usable media link from a booru response (list of posts)."""
+    if isinstance(posts, dict):  # gelbooru wraps posts in {"post": [...]}
+        posts = posts.get("post") or []
     ok = []
-    for p in posts:
+    for p in posts or []:
         link = p.get("file_url")
         if not link or (p.get("file_size") or 0) > 15_000_000:
             continue
-        if BLOCKED_TAGS & set((p.get("tag_string") or "").split()):
+        if ANIMATED_ONLY and not animated(link):
+            continue
+        tags = set((p.get("tag_string") or p.get("tags") or "").split())
+        if BLOCKED_TAGS & tags:
             continue
         ok.append(link)
     return random.choice(ok) if ok else None
 
 
+_NEG = "+-loli+-shota+-child+-toddler+-underage+-young"
 PROVIDERS = {
     "purrbot": (
         lambda t: f"https://api.purrbot.site/v2/img/nsfw/{t}/gif",
@@ -93,12 +106,30 @@ PROVIDERS = {
         lambda t: f"https://nekobot.xyz/api/image?type={t}",
         lambda d: d["message"] if d.get("success") else None,
     ),
-    "danbooru": (
+    "danbooru": (  # anonymous = max 2 tags, so no negative tags here; booru_pick filters instead
         lambda t: f"https://danbooru.donmai.us/posts.json?tags=animated_gif+{t}&random=true&limit=20",
-        danbooru_pick,
+        booru_pick,
+    ),
+    "gelbooru": (  # needs free API key (GELBOORU_*)
+        lambda t: (
+            "https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=50"
+            f"&tags=animated_gif+{t}{_NEG}&api_key={GELBOORU_API_KEY}&user_id={GELBOORU_USER_ID}"
+        ),
+        booru_pick,
+    ),
+    "rule34": (  # needs free API key (RULE34_*)
+        lambda t: (
+            "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=50"
+            f"&tags=animated+{t}{_NEG}+-3d&api_key={RULE34_API_KEY}&user_id={RULE34_USER_ID}"
+        ),
+        booru_pick,
     ),
 }
-LIMITS = {"redgifs": 4, "danbooru": 3}  # max parallel requests per provider
+AUTH = {}
+if DANBOORU_LOGIN and DANBOORU_API_KEY:  # optional: avoids shared-IP rate limits
+    AUTH["danbooru"] = aiohttp.BasicAuth(DANBOORU_LOGIN, DANBOORU_API_KEY)
+LIMITS = {"redgifs": 4, "danbooru": 1, "gelbooru": 2, "rule34": 2}  # parallel requests per provider
+SPACING = {"danbooru": 0.5, "gelbooru": 0.3, "rule34": 0.3}  # pause after each request (rate limits)
 SEMS: dict[str, asyncio.Semaphore] = {}
 
 # reaction -> [(provider, tag), ...]. Same reaction in several APIs = several sources.
@@ -133,10 +164,23 @@ REACTIONS = {
     # ---- random pools (RedGifs search is loose, so these are NOT categorized)
     "hentai": [("danbooru", "sex"), ("danbooru", "fellatio"), ("danbooru", "yuri"), ("redgifs", "hentai")],
     "real": [
-        ("redgifs", ""), ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"),
-        ("redgifs", "lesbian"), ("redgifs", "masturbation"), ("nekobot", "pgif"),
+        ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"), ("redgifs", "lesbian"),
+        ("redgifs", "threesome"), ("redgifs", "cumshot"), ("redgifs", "handjob"),
+        ("redgifs", "doggystyle"), ("redgifs", "cowgirl"), ("redgifs", "creampie"),
+        ("redgifs", "facial"), ("redgifs", "pov sex"), ("redgifs", "deepthroat"),
+        ("redgifs", "missionary"), ("nekobot", "pgif"),
     ],
 }
+# With free API keys, Gelbooru / Rule34 are added as extra sources for every Danbooru-tagged reaction.
+for _name, _lst in REACTIONS.items():
+    for _prov, _tag in list(_lst):
+        if _prov != "danbooru":
+            continue
+        if GELBOORU_API_KEY and GELBOORU_USER_ID:
+            _lst.append(("gelbooru", _tag))
+        if RULE34_API_KEY and RULE34_USER_ID:
+            _lst.append(("rule34", _tag))
+
 ALIASES = {
     "bj": "blowjob", "sex": "fuck", "lick": "pussylick", "3some": "threesome_ffm",
     "lesbian": "yuri", "gay": "yaoi", "smack": "spank", "titfuck": "paizuri",
@@ -280,32 +324,29 @@ async def rg_token(force: bool = False) -> str:
 
 
 async def rg_pick(tag: str) -> str | None:
-    if True:
-        for attempt in range(2):
-            tok = await rg_token(force=attempt == 1)
-            params = {
-                "order": random.choice(["trending", "latest"]),
-                "count": 40,
-                "page": random.randint(1, 3),
-            }
-            if tag:
-                params["search_text"] = tag
-            headers = {"User-Agent": UA, "Authorization": f"Bearer {tok}"}
-            async with http.get("https://api.redgifs.com/v2/gifs/search", params=params, headers=headers) as r:
-                if r.status in (401, 403) and attempt == 0:
-                    continue  # token expired -> refresh once
-                if r.status != 200:
-                    raise ValueError(f"redgifs HTTP {r.status}")
-                data = await r.json(content_type=None)
-            urls = []
-            for g in data.get("gifs") or []:
-                u = g.get("urls") or {}
-                link = u.get("sd") or u.get("hd")
-                if link:
-                    urls.append(link)
-            if urls:
-                return random.choice(urls)
-        return None
+    page = random.randint(1, 8)  # deep pages = more variety than only the top results
+    for attempt in range(3):
+        tok = await rg_token(force=attempt == 1)
+        params = {"order": random.choice(["trending", "latest"]), "count": 40, "page": page}
+        if tag:
+            params["search_text"] = tag
+        headers = {"User-Agent": UA, "Authorization": f"Bearer {tok}"}
+        async with http.get("https://api.redgifs.com/v2/gifs/search", params=params, headers=headers) as r:
+            if r.status in (401, 403) and attempt == 0:
+                continue  # token expired -> refresh once
+            if r.status != 200:
+                raise ValueError(f"redgifs HTTP {r.status}")
+            data = await r.json(content_type=None)
+        urls = []
+        for g in data.get("gifs") or []:
+            u = g.get("urls") or {}
+            link = u.get("sd") or u.get("hd")
+            if link:
+                urls.append(link)
+        if urls:
+            return random.choice(urls)
+        page = 1  # page past the end -> fall back to the first page
+    return None
 
 
 async def fetch(src: Source) -> str | None:
@@ -315,10 +356,18 @@ async def fetch(src: Source) -> str | None:
                 link = await rg_pick(src.tag)
             else:
                 url_fn, pick = PROVIDERS[src.provider]
-                async with http.get(url_fn(src.tag)) as r:
-                    if r.status != 200:
-                        raise ValueError(f"HTTP {r.status}")
-                    link = pick(await r.json(content_type=None))
+                for attempt in range(2):
+                    async with http.get(url_fn(src.tag), auth=AUTH.get(src.provider)) as r:
+                        if r.status == 429 and attempt == 0:  # rate limited: wait once, retry
+                            wait = float(r.headers.get("Retry-After", 2) or 2)
+                            await asyncio.sleep(min(wait, 5))
+                            continue
+                        if r.status != 200:
+                            body = (await r.text())[:100].replace("\n", " ")
+                            raise ValueError(f"HTTP {r.status} {body}")
+                        link = pick(await r.json(content_type=None))
+                    break
+            await asyncio.sleep(SPACING.get(src.provider, 0))
         if not isinstance(link, str) or not link.startswith("http"):
             raise ValueError("no link in response")
     except Exception as e:  # noqa: BLE001
@@ -337,7 +386,7 @@ def cache_put(reaction: str, link: str) -> None:
 
 async def probe(src: Source) -> None:
     """Health check: source must yield a usable link within 3 tries."""
-    for _ in range(3):
+    for _ in range(2):
         link = await fetch(src)
         if link and good(link):
             if not src.ok:

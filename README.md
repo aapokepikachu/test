@@ -32,4 +32,5 @@ Without a public URL the bot runs in polling mode.
 
 ## Sources
 purrbot.site (curated), danbooru (tag-accurate anime gifs, underage-tag filter), redgifs.com (only for random `real` and `hentai`), nekobot.xyz.
+Optional free API keys (see `.env.example`) add Gelbooru and Rule34 as extra anime sources.
 Dead sources are dropped automatically by the health check. Watch the Render logs for `source DOWN` / `source REMOVED`.
