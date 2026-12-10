@@ -80,20 +80,28 @@ BLOCKED_TAGS = {
 
 def booru_pick(posts) -> str | None:
     """Pick a usable media link from a booru response (list of posts)."""
-    if isinstance(posts, dict):  # gelbooru wraps posts in {"post": [...]}
-        posts = posts.get("post") or []
-    ok = []
-    for p in posts or []:
+    if isinstance(posts, dict):  # gelbooru wraps posts in {"post": [...]}; errors are dicts too
+        if "post" not in posts:
+            raise ValueError(f"unexpected reply: {str(posts)[:100]}")
+        posts = posts["post"] or []
+    if not posts:
+        raise ValueError("0 posts returned")
+    ok, why = [], {"no_url": 0, "too_big": 0, "static": 0, "blocked": 0}
+    for p in posts:
         link = p.get("file_url")
-        if not link or (p.get("file_size") or 0) > 15_000_000:
-            continue
-        if ANIMATED_ONLY and not animated(link):
-            continue
-        tags = set((p.get("tag_string") or p.get("tags") or "").split())
-        if BLOCKED_TAGS & tags:
-            continue
-        ok.append(link)
-    return random.choice(ok) if ok else None
+        if not link:
+            why["no_url"] += 1
+        elif (p.get("file_size") or 0) > 15_000_000:
+            why["too_big"] += 1
+        elif ANIMATED_ONLY and not animated(link):
+            why["static"] += 1
+        elif BLOCKED_TAGS & set((p.get("tag_string") or p.get("tags") or "").split()):
+            why["blocked"] += 1
+        else:
+            ok.append(link)
+    if not ok:
+        raise ValueError(f"{len(posts)} posts, none usable {why}")
+    return random.choice(ok)
 
 
 _NEG = "+-loli+-shota+-child+-toddler+-underage+-young"
@@ -163,12 +171,11 @@ REACTIONS = {
     "neko": [("purrbot", "neko")],
     # ---- random pools (RedGifs search is loose, so these are NOT categorized)
     "hentai": [("danbooru", "sex"), ("danbooru", "fellatio"), ("danbooru", "yuri"), ("redgifs", "hentai")],
-    "real": [
-        ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"), ("redgifs", "lesbian"),
-        ("redgifs", "threesome"), ("redgifs", "cumshot"), ("redgifs", "handjob"),
-        ("redgifs", "doggystyle"), ("redgifs", "cowgirl"), ("redgifs", "creampie"),
-        ("redgifs", "facial"), ("redgifs", "pov sex"), ("redgifs", "deepthroat"),
-        ("redgifs", "missionary"), ("nekobot", "pgif"),
+    "real": [  # couples only
+        ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"), ("redgifs", "cumshot"),
+        ("redgifs", "handjob"), ("redgifs", "doggystyle"), ("redgifs", "cowgirl"),
+        ("redgifs", "creampie"), ("redgifs", "facial"), ("redgifs", "pov"),
+        ("redgifs", "deepthroat"), ("redgifs", "missionary"),
     ],
 }
 # With free API keys, Gelbooru / Rule34 are added as extra sources for every Danbooru-tagged reaction.
@@ -279,6 +286,7 @@ class Source:
     reaction: str
     ok: bool = True
     fails: int = 0
+    last_error: str = ""
 
 
 SOURCES: dict[str, list[Source]] = {
@@ -323,6 +331,12 @@ async def rg_token(force: bool = False) -> str:
     return RG["token"]
 
 
+SOLO_TAGS = {
+    "solo", "solo female", "solo girl", "solo male", "masturbation", "masturbating", "selfie",
+    "striptease", "tease", "teasing", "vibrator", "dildo", "toy", "toys", "webcam", "cam", "onlyfans",
+}
+
+
 async def rg_pick(tag: str) -> str | None:
     page = random.randint(1, 8)  # deep pages = more variety than only the top results
     for attempt in range(3):
@@ -339,6 +353,8 @@ async def rg_pick(tag: str) -> str | None:
             data = await r.json(content_type=None)
         urls = []
         for g in data.get("gifs") or []:
+            if SOLO_TAGS & {str(t).lower() for t in (g.get("tags") or [])}:
+                continue  # couples only
             u = g.get("urls") or {}
             link = u.get("sd") or u.get("hd")
             if link:
@@ -372,6 +388,7 @@ async def fetch(src: Source) -> str | None:
             raise ValueError("no link in response")
     except Exception as e:  # noqa: BLE001
         src.fails += 1
+        src.last_error = f"{type(e).__name__}: {e}"[:150]
         if src.fails >= 3 and src.ok:
             src.ok = False
             log.warning("source DOWN %s/%s (%s)", src.provider, src.tag, e)
@@ -395,7 +412,7 @@ async def probe(src: Source) -> None:
             cache_put(src.reaction, link)
             return
     if src.ok:
-        log.warning("source REMOVED %s/%s (no usable link)", src.provider, src.tag)
+        log.warning("source REMOVED %s/%s (%s)", src.provider, src.tag, src.last_error or "no usable link")
     src.ok = False
 
 
@@ -550,6 +567,16 @@ async def deliver(anchor: Message, name: str, caption: str, ctx: dict) -> bool:
         except Exception as e:  # noqa: BLE001
             log.warning("send failed for %s: %s", link, e)
     return False
+
+
+@router.message(Command("sources"))
+async def sources_status(m: Message) -> None:
+    down = [s for lst in SOURCES.values() for s in lst if not s.ok]
+    total = sum(len(v) for v in SOURCES.values())
+    lines = [f"<b>Sources</b>: {total - len(down)}/{total} up, {len(live_reactions())}/{len(SOURCES)} reactions live"]
+    for s in down:
+        lines.append(f"✗ <code>{html.escape(s.provider)}/{html.escape(s.tag)}</code> ({s.reaction}): {html.escape(s.last_error or 'no usable link')}")
+    await m.reply("\n".join(lines)[:3900])
 
 
 @router.message(Command("react"))
