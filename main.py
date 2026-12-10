@@ -2,7 +2,7 @@
 
 Stack: aiogram 3 + aiohttp (async, webhook mode, keep-alive HTTP session).
 Speed tricks: links are prefetched into a per-reaction cache, and Telegram
-downloads the media from the URL itself (the bot never proxies bytes).
+downloads the media from the URL itself (the bot only proxies hotlink-protected hosts).
 Reliability: every source is probed at startup and every 30 min; dead
 sources are skipped, and reactions with no live source are hidden from /react.
 """
@@ -12,7 +12,8 @@ import html
 import logging
 import os
 import random
-from collections import deque
+import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -22,7 +23,14 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import ChatMemberUpdated, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
@@ -44,73 +52,163 @@ BOT_NAME = os.getenv("BOT_NAME", "Trust Me")  # shown in bot messages; change vi
 ANIMATED_ONLY = env_bool("ANIMATED_ONLY", True)
 SPOILER = env_bool("SPOILER", True)
 CACHE_SIZE = 3
+CACHE_TTL = 900  # seconds; signed links (redgifs) expire, so drop old prefetches
 HEALTH_EVERY = 1800  # seconds
 ANIM_EXT = (".gif", ".mp4", ".webm")
+PROXY_HOSTS = ("redgifs.com",)  # signed / hotlink-protected: bot downloads, then uploads
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 
 # ------------------------------------------------------------- providers
-# name -> (url builder, link extractor). Extractors may raise; that counts as a failure.
+# Simple JSON providers: name -> (url builder, link extractor).
+# Removed: waifu.pics, waifu.im (domains dead), nekos.life (HTTP 500 on every endpoint).
 PROVIDERS = {
     "purrbot": (
         lambda t: f"https://api.purrbot.site/v2/img/nsfw/{t}/gif",
         lambda d: None if d.get("error") else d["link"],
     ),
-    "nekos.life": (
-        lambda t: f"https://nekos.life/api/v2/img/{t}",
-        lambda d: d["url"],
-    ),
     "nekobot": (
         lambda t: f"https://nekobot.xyz/api/image?type={t}",
         lambda d: d["message"] if d.get("success") else None,
     ),
+    "hmtai": (  # best effort; may be offline
+        lambda t: f"https://hmtai.hatsunia.cfd/v2/{t}",
+        lambda d: d["url"],
+    ),
 }
+# "redgifs" is special-cased below (temporary token + search); tag = search text.
 
 # reaction -> [(provider, tag), ...]. Same reaction in several APIs = several sources.
 # Dead sources (and ones that only return static images) are dropped by the health check.
-# Removed: waifu.pics + waifu.im (domains no longer resolve).
 REACTIONS = {
-    "fuck": [("purrbot", "fuck")],
-    "blowjob": [("purrbot", "blowjob"), ("nekos.life", "bj"), ("nekos.life", "blowjob")],
-    "anal": [("purrbot", "anal"), ("nekos.life", "anal")],
-    "cum": [("purrbot", "cum"), ("nekos.life", "cum")],
-    "pussylick": [("purrbot", "pussylick"), ("nekos.life", "kuni")],
-    "pussy": [("nekos.life", "pussy")],
-    "spank": [("nekos.life", "spank")],
-    "solo": [("purrbot", "solo"), ("nekos.life", "solog")],
+    # ---- anime / hentai
+    "fuck": [("purrbot", "fuck"), ("redgifs", "hentai sex")],
+    "blowjob": [("purrbot", "blowjob"), ("redgifs", "hentai blowjob")],
+    "anal": [("purrbot", "anal"), ("redgifs", "hentai anal")],
+    "cum": [("purrbot", "cum"), ("redgifs", "hentai creampie")],
+    "pussylick": [("purrbot", "pussylick"), ("redgifs", "hentai cunnilingus")],
+    "solo": [("purrbot", "solo"), ("redgifs", "hentai masturbation")],
     "solo_male": [("purrbot", "solo_male")],
     "threesome_fff": [("purrbot", "threesome_fff")],
-    "threesome_ffm": [("purrbot", "threesome_ffm")],
+    "threesome_ffm": [("purrbot", "threesome_ffm"), ("redgifs", "hentai threesome")],
     "threesome_mmf": [("purrbot", "threesome_mmf")],
-    "yuri": [("purrbot", "yuri"), ("nekos.life", "les")],
-    "yaoi": [("purrbot", "yaoi")],
-    "neko": [("purrbot", "neko"), ("nekos.life", "nsfw_neko_gif")],
-    "hentai": [("nekos.life", "Random_hentai_gif")],
-    "porn": [("nekobot", "pgif")],
+    "yuri": [("purrbot", "yuri"), ("redgifs", "hentai yuri")],
+    "yaoi": [("purrbot", "yaoi"), ("redgifs", "yaoi")],
+    "neko": [("purrbot", "neko")],
+    "hentai": [("hmtai", "gif"), ("redgifs", "hentai")],
+    "paizuri": [("redgifs", "hentai paizuri")],
+    "futa": [("redgifs", "hentai futanari")],
+    "tentacle": [("redgifs", "hentai tentacle")],
+    "spank": [("redgifs", "hentai spanking")],
+    # ---- real (IRL)
+    "real_fuck": [("redgifs", "sex")],
+    "real_blowjob": [("redgifs", "blowjob")],
+    "real_deepthroat": [("redgifs", "deepthroat")],
+    "real_handjob": [("redgifs", "handjob")],
+    "real_anal": [("redgifs", "anal")],
+    "real_cum": [("redgifs", "cumshot")],
+    "real_creampie": [("redgifs", "creampie")],
+    "real_facial": [("redgifs", "facial")],
+    "real_pussylick": [("redgifs", "pussy licking")],
+    "real_squirt": [("redgifs", "squirting")],
+    "real_solo": [("redgifs", "masturbation")],
+    "real_threesome": [("redgifs", "threesome")],
+    "real_lesbian": [("redgifs", "lesbian")],
+    "real_gay": [("redgifs", "gay")],
+    "real_doggy": [("redgifs", "doggystyle")],
+    "real_cowgirl": [("redgifs", "cowgirl")],
+    "real_spank": [("redgifs", "spanking")],
+    "real_boobs": [("redgifs", "tits")],
+    "real_ass": [("redgifs", "ass")],
+    "porn": [("nekobot", "pgif"), ("redgifs", "porn")],
 }
 ALIASES = {
     "bj": "blowjob", "sex": "fuck", "lick": "pussylick", "creampie": "cum",
     "lesbian": "yuri", "gay": "yaoi", "3some": "threesome_ffm", "smack": "spank",
+    "titfuck": "paizuri", "tentacles": "tentacle", "irl": "real_fuck",
 }
 
 # Caption sentences for `/react <name> <target>`. {a} = sender, {b} = target.
+# Names not listed fall back to the same name without "real_", then to "{a} <name>s {b}".
 VERBS = {
     "fuck": "{a} fucks {b}",
     "blowjob": "{a} gives {b} a blowjob",
+    "deepthroat": "{a} deepthroats {b}",
+    "handjob": "{a} gives {b} a handjob",
     "anal": "{a} fucks {b} in the ass",
     "cum": "{a} cums on {b}",
+    "creampie": "{a} fills {b} up",
+    "facial": "{a} cums on {b}'s face",
     "pussylick": "{a} licks {b}'s pussy",
-    "pussy": "{a} plays with {b}'s pussy",
-    "spank": "{a} spanks {b}",
+    "squirt": "{a} makes {b} squirt",
     "solo": "{a} gets off thinking about {b}",
     "solo_male": "{a} gets off thinking about {b}",
+    "threesome": "{a} pulls {b} into a threesome",
     "threesome_fff": "{a} pulls {b} into a threesome",
     "threesome_ffm": "{a} pulls {b} into a threesome",
     "threesome_mmf": "{a} pulls {b} into a threesome",
     "yuri": "{a} and {b} go yuri",
+    "lesbian": "{a} and {b} go lesbian",
     "yaoi": "{a} and {b} go yaoi",
+    "gay": "{a} and {b} go gay",
+    "doggy": "{a} takes {b} doggystyle",
+    "cowgirl": "{a} rides {b}",
+    "spank": "{a} spanks {b}",
+    "boobs": "{a} grabs {b}'s tits",
+    "ass": "{a} slaps {b}'s ass",
+    "paizuri": "{a} gets a titfuck from {b}",
+    "futa": "{a} and {b} go futa",
+    "tentacle": "{a} ties {b} up with tentacles",
     "neko": "{a} brings a neko for {b}",
     "hentai": "{a} shows {b} some hentai",
     "porn": "{a} shows {b} some porn",
 }
+
+TRUTHS = [
+    "What's the most embarrassing thing that's happened to you on a date?",
+    "Who in this group would you most want to kiss?",
+    "What's your biggest turn-on?",
+    "Have you ever sent a spicy text to the wrong person? What happened?",
+    "What's the wildest place you've hooked up, or wanted to?",
+    "What's a fantasy you've never told anyone?",
+    "Which celebrity could you not say no to?",
+    "What's the best kiss you've ever had, and what made it so good?",
+    "What's something you want to try in bed but haven't yet?",
+    "Who in this chat has the sexiest voice?",
+    "What's your most awkward moment during intimacy?",
+    "What's your go-to flirting move, and does it actually work?",
+    "What do you usually wear to bed?",
+    "What's the first thing you notice about someone attractive?",
+    "Have you ever had a crush on a friend? Did they find out?",
+    "What's the longest you've gone without a kiss?",
+    "Rate your flirting skills from 1 to 10 and defend the number.",
+    "What's your guiltiest pleasure that isn't food?",
+    "If you could spend one night with anyone in this group, who and why?",
+    "What's the dirtiest thing you've ever searched for or watched? Keep it PG-13 in detail.",
+    "Which part of your body are you most confident about?",
+    "What's the boldest thing you've ever done to get someone's attention?",
+]
+DARES = [
+    "Send a flirty voice note to the group.",
+    "Write a 4-line dirty poem about the person who messaged last.",
+    "Change your display name to something spicy for the next hour.",
+    "Describe your type using only emojis.",
+    "Send your best seductive 'hello' as a voice message.",
+    "Give the last person who messaged an honest 1 to 10 rating, with a reason.",
+    "Read your last sent text out loud in a sexy voice.",
+    "Send a selfie with your most smoldering face (fully clothed).",
+    "Compliment the next 3 people who message in the flirtiest way you can.",
+    "Use only innuendos for your next 5 messages.",
+    "Pick someone here and describe your dream date with them.",
+    "Share the song you'd put on for a romantic night.",
+    "Confess a harmless secret turn-on.",
+    "Do your best pick-up line on the person above you.",
+    "Describe your perfect kiss in exactly 10 words.",
+    "Send a voice note moaning 'Trust Me' in the most dramatic way possible.",
+    "Tell the group your most over-the-top fantasy date, with zero shame.",
+    "Let the group pick your next profile picture for an hour.",
+    "Text the group an apology in the form of a love letter.",
+    "Pick two people here and say who you'd rather be stuck in a lift with.",
+]
 
 
 @dataclass
@@ -125,10 +223,14 @@ class Source:
 SOURCES: dict[str, list[Source]] = {
     r: [Source(p, t, r) for p, t in lst] for r, lst in REACTIONS.items()
 }
-CACHE: dict[str, deque] = {r: deque(maxlen=CACHE_SIZE) for r in REACTIONS}
+CACHE: dict[str, deque] = {r: deque(maxlen=CACHE_SIZE) for r in REACTIONS}  # (link, timestamp)
 FILLING: set[str] = set()
 TASKS: set[asyncio.Task] = set()
+CTX: "OrderedDict[str, dict]" = OrderedDict()  # data behind "Another" buttons
+CTX_MAX = 1000
 http: aiohttp.ClientSession  # created on startup
+RG_SEM: asyncio.Semaphore  # limits parallel redgifs calls
+RG = {"token": None}
 
 
 def spawn(coro) -> None:
@@ -145,15 +247,60 @@ def good(link: str) -> bool:
     return (not ANIMATED_ONLY) or animated(link)
 
 
+def needs_proxy(link: str) -> bool:
+    host = urlparse(link).hostname or ""
+    return host.endswith(PROXY_HOSTS)
+
+
 # ------------------------------------------------------------ fetch logic
+async def rg_token(force: bool = False) -> str:
+    if RG["token"] and not force:
+        return RG["token"]
+    async with http.get("https://api.redgifs.com/v2/auth/temporary", headers={"User-Agent": UA}) as r:
+        if r.status != 200:
+            raise ValueError(f"redgifs auth HTTP {r.status}")
+        RG["token"] = (await r.json(content_type=None))["token"]
+    return RG["token"]
+
+
+async def rg_pick(tag: str) -> str | None:
+    async with RG_SEM:
+        for attempt in range(2):
+            tok = await rg_token(force=attempt == 1)
+            params = {
+                "search_text": tag,
+                "order": random.choice(["trending", "latest"]),
+                "count": 40,
+                "page": random.randint(1, 3),
+            }
+            headers = {"User-Agent": UA, "Authorization": f"Bearer {tok}"}
+            async with http.get("https://api.redgifs.com/v2/gifs/search", params=params, headers=headers) as r:
+                if r.status in (401, 403) and attempt == 0:
+                    continue  # token expired -> refresh once
+                if r.status != 200:
+                    raise ValueError(f"redgifs HTTP {r.status}")
+                data = await r.json(content_type=None)
+            urls = []
+            for g in data.get("gifs") or []:
+                u = g.get("urls") or {}
+                link = u.get("sd") or u.get("hd")
+                if link:
+                    urls.append(link)
+            if urls:
+                return random.choice(urls)
+        return None
+
+
 async def fetch(src: Source) -> str | None:
-    url_fn, pick = PROVIDERS[src.provider]
     try:
-        async with http.get(url_fn(src.tag)) as r:
-            if r.status != 200:
-                raise ValueError(f"HTTP {r.status}")
-            data = await r.json(content_type=None)
-        link = pick(data)
+        if src.provider == "redgifs":
+            link = await rg_pick(src.tag)
+        else:
+            url_fn, pick = PROVIDERS[src.provider]
+            async with http.get(url_fn(src.tag)) as r:
+                if r.status != 200:
+                    raise ValueError(f"HTTP {r.status}")
+                link = pick(await r.json(content_type=None))
         if not isinstance(link, str) or not link.startswith("http"):
             raise ValueError("no link in response")
     except Exception as e:  # noqa: BLE001
@@ -166,6 +313,10 @@ async def fetch(src: Source) -> str | None:
     return link
 
 
+def cache_put(reaction: str, link: str) -> None:
+    CACHE[reaction].append((link, time.monotonic()))
+
+
 async def probe(src: Source) -> None:
     """Health check: source must yield a usable link within 3 tries."""
     for _ in range(3):
@@ -174,7 +325,7 @@ async def probe(src: Source) -> None:
             if not src.ok:
                 log.info("source UP %s/%s", src.provider, src.tag)
             src.ok = True
-            CACHE[src.reaction].append(link)
+            cache_put(src.reaction, link)
             return
     if src.ok:
         log.warning("source REMOVED %s/%s (no usable link)", src.provider, src.tag)
@@ -201,14 +352,20 @@ async def refill(reaction: str) -> None:
             link = await fresh(reaction)
             if not link:
                 break
-            CACHE[reaction].append(link)
+            cache_put(reaction, link)
     finally:
         FILLING.discard(reaction)
 
 
 async def get_link(reaction: str) -> str | None:
     dq = CACHE[reaction]
-    link = dq.popleft() if dq else None
+    link = None
+    now = time.monotonic()
+    while dq:
+        cand, ts = dq.popleft()
+        if now - ts < CACHE_TTL:
+            link = cand
+            break
     if len(dq) < CACHE_SIZE:
         spawn(refill(reaction))
     return link or await fresh(reaction)
@@ -231,9 +388,20 @@ async def health_loop() -> None:
         await asyncio.sleep(HEALTH_EVERY)
 
 
+async def download(link: str) -> bytes:
+    headers = {"User-Agent": UA, "Referer": "https://www.redgifs.com/"}
+    async with http.get(link, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as r:
+        if r.status != 200:
+            raise ValueError(f"download HTTP {r.status}")
+        if int(r.headers.get("Content-Length", 0)) > 20_000_000:
+            raise ValueError("file too large")
+        return await r.read()
+
+
 # --------------------------------------------------------------- handlers
 router = Router()
 router.message.filter(F.chat.id == CHAT_ID)  # all other chats are ignored silently
+router.callback_query.filter(F.message.chat.id == CHAT_ID)
 leave_router = Router()
 
 
@@ -245,16 +413,77 @@ async def leave_foreign_chat(e: ChatMemberUpdated, bot: Bot) -> None:
         pass
 
 
+def new_ctx(data: dict) -> str:
+    cid = f"{int(time.time() * 1000):x}{random.randrange(16**3):03x}"
+    CTX[cid] = data
+    while len(CTX) > CTX_MAX:
+        CTX.popitem(last=False)
+    return cid
+
+
+def another_kb(cid: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🔁 Another", callback_data=f"again:{cid}")]]
+    )
+
+
+def sentence(name: str) -> str:
+    return VERBS.get(name) or VERBS.get(name.removeprefix("real_")) or ("{a} " + name + "s {b}")
+
+
+def build_caption(name: str, sender: str, typed: str | None, reply_to: str | None) -> str:
+    a = html.escape(sender)
+    if typed:
+        return sentence(name).format(a=a, b=html.escape(typed))
+    if reply_to:
+        return f"{a} → {name} → {html.escape(reply_to)}"
+    return f"{a} · {name}"
+
+
 def reaction_list() -> str:
     live = live_reactions()
     if not live:
         return "No reaction sources are up right now. Try again in a few minutes."
-    lines = [f"• <code>{n}</code>" + (f" ({c} sources)" if c > 1 else "") for n, c in sorted(live.items())]
-    return (
-        f"🔞 <b>{html.escape(BOT_NAME)}</b> · Reactions\n" + "\n".join(lines)
-        + "\n\nUse: <code>/react &lt;name&gt;</code> (reply to someone to aim it at them)"
-        + "\nOr: <code>/react random</code>"
+    anime = sorted(n for n in live if not n.startswith("real_") and n != "porn")
+    real = sorted(n for n in live if n.startswith("real_") or n == "porn")
+    fmt = lambda names: ", ".join(f"<code>{n}</code>" for n in names)  # noqa: E731
+    out = f"🔞 <b>{html.escape(BOT_NAME)}</b> · Reactions\n"
+    if anime:
+        out += f"\n<b>Anime / hentai</b>\n{fmt(anime)}\n"
+    if real:
+        out += f"\n<b>Real</b>\n{fmt(real)}\n"
+    out += (
+        "\nUse: <code>/react &lt;name&gt;</code>"
+        "\nAim it: <code>/react fuck @user</code> or reply to someone"
+        "\nRandom: <code>/react random</code>"
+        "\nGames: /truth /dare"
     )
+    return out
+
+
+async def send_media(anchor: Message, link: str, caption: str, kb: InlineKeyboardMarkup) -> None:
+    media = link
+    if needs_proxy(link):
+        media = BufferedInputFile(await download(link), filename="reaction.mp4")
+    kw = {"caption": caption, "has_spoiler": SPOILER, "reply_markup": kb}
+    if animated(link):
+        await anchor.reply_animation(media, **kw)
+    else:
+        await anchor.reply_photo(media, **kw)
+
+
+async def deliver(anchor: Message, name: str, caption: str, ctx: dict) -> bool:
+    kb = another_kb(new_ctx(ctx))
+    for _ in range(3):  # a link Telegram can't use -> try another one
+        link = await get_link(name)
+        if not link:
+            break
+        try:
+            await send_media(anchor, link, caption, kb)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("send failed for %s: %s", link, e)
+    return False
 
 
 @router.message(Command("react"))
@@ -273,47 +502,83 @@ async def react(m: Message, command: CommandObject) -> None:
         return
 
     target = m.reply_to_message
-    me = html.escape(m.from_user.full_name) if m.from_user else "Someone"
-    typed = " ".join(raw[1:]).strip().lstrip("@").strip()  # /react fuck @Zippo -> "Zippo"
+    sender = m.from_user.full_name if m.from_user else "Someone"
+    typed = " ".join(raw[1:]).strip().lstrip("@").strip() or None  # /react fuck @Zippo -> "Zippo"
+    reply_to = target.from_user.full_name if (target and target.from_user and not typed) else None
 
-    anchor = target or m
+    anchor = m if typed else (target or m)
+    caption = build_caption(name, sender, typed, reply_to)
+    ctx = {"kind": "react", "name": name, "typed": typed, "reply_to": reply_to}
+    if not await deliver(anchor, name, caption, ctx):
+        await m.reply("Couldn't fetch that one right now. Try again.")
+
+
+def pick_prompt(kind: str, last: str | None = None) -> str:
+    pool = TRUTHS if kind == "truth" else DARES
+    choices = [p for p in pool if p != last] or pool
+    return random.choice(choices)
+
+
+def prompt_text(kind: str, who: str, prompt: str) -> str:
+    icon = "🫣" if kind == "truth" else "😈"
+    return f"{icon} <b>{kind.capitalize()}</b> for <b>{html.escape(who)}</b>\n\n{prompt}"
+
+
+@router.message(Command("truth", "dare"))
+async def truth_dare(m: Message, command: CommandObject) -> None:
+    kind = command.command.lower()
+    typed = (command.args or "").strip().lstrip("@").strip()
+    target = m.reply_to_message
     if typed:
-        caption = VERBS.get(name, "{a} " + name + "s {b}").format(a=me, b=html.escape(typed))
-        anchor = m
+        who = typed
     elif target and target.from_user:
-        caption = f"{me} → {name} → {html.escape(target.from_user.full_name)}"
+        who = target.from_user.full_name
     else:
-        caption = f"{me} · {name}"
+        who = m.from_user.full_name if m.from_user else "Someone"
+    prompt = pick_prompt(kind)
+    cid = new_ctx({"kind": kind, "who": who, "last": prompt})
+    await m.answer(prompt_text(kind, who, prompt), reply_markup=another_kb(cid))
 
-    for _ in range(3):  # a URL Telegram can't fetch -> try another link
-        link = await get_link(name)
-        if not link:
-            break
-        try:
-            send = anchor.reply_animation if animated(link) else anchor.reply_photo
-            kw = {"animation": link} if animated(link) else {"photo": link}
-            await send(**kw, caption=caption, has_spoiler=SPOILER)
-            return
-        except TelegramAPIError as e:
-            log.warning("telegram rejected %s: %s", link, e)
-    await m.reply("Couldn't fetch that one right now. Try again.")
+
+@router.callback_query(F.data.startswith("again:"))
+async def again(cb: CallbackQuery) -> None:
+    ctx = CTX.get(cb.data.split(":", 1)[1])
+    anchor = cb.message
+    if not ctx or not isinstance(anchor, Message):
+        await cb.answer("That one expired. Send the command again.", show_alert=False)
+        return
+    await cb.answer()
+    try:  # only the newest message keeps its button
+        await anchor.edit_reply_markup(reply_markup=None)
+    except TelegramAPIError:
+        pass
+
+    if ctx["kind"] == "react":
+        sender = cb.from_user.full_name
+        caption = build_caption(ctx["name"], sender, ctx["typed"], ctx["reply_to"])
+        if not await deliver(anchor, ctx["name"], caption, dict(ctx)):
+            await anchor.answer("Couldn't fetch another one right now.")
+    else:
+        prompt = pick_prompt(ctx["kind"], ctx.get("last"))
+        cid = new_ctx({**ctx, "last": prompt})
+        await anchor.answer(prompt_text(ctx["kind"], ctx["who"], prompt), reply_markup=another_kb(cid))
 
 
 # ---------------------------------------------------------------- startup
+ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member"]
+
+
 async def on_startup(bot: Bot) -> None:
-    global http
+    global http, RG_SEM
     http = aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=6),
+        timeout=aiohttp.ClientTimeout(total=8),
         connector=aiohttp.TCPConnector(limit=50, ttl_dns_cache=300),
         headers={"User-Agent": "reactbot/1.0"},
     )
+    RG_SEM = asyncio.Semaphore(4)
     spawn(health_loop())  # first probe runs in background so the port binds fast
     if BASE_URL:
-        await bot.set_webhook(
-            f"{BASE_URL}/webhook",
-            secret_token=SECRET,
-            allowed_updates=["message", "my_chat_member"],
-        )
+        await bot.set_webhook(f"{BASE_URL}/webhook", secret_token=SECRET, allowed_updates=ALLOWED_UPDATES)
         log.info("webhook set: %s/webhook", BASE_URL)
     else:
         await bot.delete_webhook()
@@ -344,7 +609,7 @@ def main() -> None:
         setup_application(app, dp, bot=bot)
         web.run_app(app, host="0.0.0.0", port=PORT)
     else:
-        asyncio.run(dp.start_polling(bot, allowed_updates=["message", "my_chat_member"]))
+        asyncio.run(dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES))
 
 
 if __name__ == "__main__":

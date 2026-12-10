@@ -16,6 +16,8 @@ Telegram reaction GIF bot (NSFW) for a single group. aiogram 3 + aiohttp, webhoo
 - `/react <name>` sends a GIF (reply to someone to aim it)
 - `/react <name> @user` makes a sentence, e.g. `/react fuck @Zippo` -> "Zomm fucks Zippo"
 - `/react random`
+- `/truth`, `/dare` (add `@name` or reply to aim at someone)
+- Every GIF and prompt has a "🔁 Another" button
 
 ## Deploy (Render)
 Free Web Service, build `pip install -r requirements.txt`, start `python main.py`, health check `/health`.
@@ -27,3 +29,8 @@ pip install -r requirements.txt
 BOT_TOKEN=... ALLOWED_CHAT_ID=... python main.py
 ```
 Without a public URL the bot runs in polling mode.
+
+## Sources
+purrbot.site, redgifs.com (anime/hentai + real, bot downloads and uploads these), nekobot.xyz, hmtai (best effort).
+Dead sources are dropped automatically by the health check. Watch the Render logs for `source DOWN` / `source REMOVED`.
+Reactions starting with `real_` are real (non-anime) content.
