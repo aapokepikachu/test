@@ -7,6 +7,7 @@ Reliability: every source is probed at startup and every 30 min; dead
 sources are skipped, and reactions with no live source are hidden from /react.
 """
 import asyncio
+import contextlib
 import hashlib
 import html
 import logging
@@ -60,7 +61,29 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 
 # ------------------------------------------------------------- providers
 # Simple JSON providers: name -> (url builder, link extractor).
-# Removed: waifu.pics, waifu.im (domains dead), nekos.life (HTTP 500 on every endpoint).
+# Removed (dead): waifu.pics, waifu.im, nekos.life (HTTP 500), hmtai (DNS gone).
+# "redgifs" is special-cased below (temporary token + search); tag = search text, "" = trending.
+# Danbooru is tag-accurate (human-tagged), so it drives the categorized anime reactions.
+# Posts tagged with anything in BLOCKED_TAGS are always skipped (best-effort underage filter).
+BLOCKED_TAGS = {
+    "loli", "shota", "lolicon", "shotacon", "child", "toddler", "infant", "baby", "underage",
+    "aged_down", "age_regression", "young", "young_girl", "little_girl", "little_boy",
+    "elementary_school_student", "kindergarten", "preschooler", "child_on_child",
+}
+
+
+def danbooru_pick(posts: list) -> str | None:
+    ok = []
+    for p in posts:
+        link = p.get("file_url")
+        if not link or (p.get("file_size") or 0) > 15_000_000:
+            continue
+        if BLOCKED_TAGS & set((p.get("tag_string") or "").split()):
+            continue
+        ok.append(link)
+    return random.choice(ok) if ok else None
+
+
 PROVIDERS = {
     "purrbot": (
         lambda t: f"https://api.purrbot.site/v2/img/nsfw/{t}/gif",
@@ -70,61 +93,54 @@ PROVIDERS = {
         lambda t: f"https://nekobot.xyz/api/image?type={t}",
         lambda d: d["message"] if d.get("success") else None,
     ),
-    "hmtai": (  # best effort; may be offline
-        lambda t: f"https://hmtai.hatsunia.cfd/v2/{t}",
-        lambda d: d["url"],
+    "danbooru": (
+        lambda t: f"https://danbooru.donmai.us/posts.json?tags=animated_gif+{t}&random=true&limit=20",
+        danbooru_pick,
     ),
 }
-# "redgifs" is special-cased below (temporary token + search); tag = search text.
+LIMITS = {"redgifs": 4, "danbooru": 3}  # max parallel requests per provider
+SEMS: dict[str, asyncio.Semaphore] = {}
 
 # reaction -> [(provider, tag), ...]. Same reaction in several APIs = several sources.
 # Dead sources (and ones that only return static images) are dropped by the health check.
 REACTIONS = {
-    # ---- anime / hentai
-    "fuck": [("purrbot", "fuck"), ("redgifs", "hentai sex")],
-    "blowjob": [("purrbot", "blowjob"), ("redgifs", "hentai blowjob")],
-    "anal": [("purrbot", "anal"), ("redgifs", "hentai anal")],
-    "cum": [("purrbot", "cum"), ("redgifs", "hentai creampie")],
-    "pussylick": [("purrbot", "pussylick"), ("redgifs", "hentai cunnilingus")],
-    "solo": [("purrbot", "solo"), ("redgifs", "hentai masturbation")],
+    # ---- anime / hentai (categorized: purrbot curated + danbooru tags)
+    "fuck": [("purrbot", "fuck"), ("danbooru", "sex")],
+    "blowjob": [("purrbot", "blowjob"), ("danbooru", "fellatio")],
+    "deepthroat": [("danbooru", "deepthroat")],
+    "handjob": [("danbooru", "handjob")],
+    "footjob": [("danbooru", "footjob")],
+    "paizuri": [("danbooru", "paizuri")],
+    "anal": [("purrbot", "anal"), ("danbooru", "anal")],
+    "cum": [("purrbot", "cum"), ("danbooru", "cum")],
+    "creampie": [("danbooru", "cum_in_pussy")],
+    "facial": [("danbooru", "facial")],
+    "pussylick": [("purrbot", "pussylick"), ("danbooru", "cunnilingus")],
+    "squirt": [("danbooru", "squirting")],
+    "solo": [("purrbot", "solo"), ("danbooru", "masturbation")],
     "solo_male": [("purrbot", "solo_male")],
+    "doggy": [("danbooru", "doggystyle")],
+    "cowgirl": [("danbooru", "cowgirl_position")],
     "threesome_fff": [("purrbot", "threesome_fff")],
-    "threesome_ffm": [("purrbot", "threesome_ffm"), ("redgifs", "hentai threesome")],
+    "threesome_ffm": [("purrbot", "threesome_ffm"), ("danbooru", "threesome")],
     "threesome_mmf": [("purrbot", "threesome_mmf")],
-    "yuri": [("purrbot", "yuri"), ("redgifs", "hentai yuri")],
-    "yaoi": [("purrbot", "yaoi"), ("redgifs", "yaoi")],
+    "yuri": [("purrbot", "yuri"), ("danbooru", "yuri")],
+    "yaoi": [("purrbot", "yaoi"), ("danbooru", "yaoi")],
+    "futa": [("danbooru", "futanari")],
+    "tentacle": [("danbooru", "tentacles")],
+    "spank": [("danbooru", "spanking")],
     "neko": [("purrbot", "neko")],
-    "hentai": [("hmtai", "gif"), ("redgifs", "hentai")],
-    "paizuri": [("redgifs", "hentai paizuri")],
-    "futa": [("redgifs", "hentai futanari")],
-    "tentacle": [("redgifs", "hentai tentacle")],
-    "spank": [("redgifs", "hentai spanking")],
-    # ---- real (IRL)
-    "real_fuck": [("redgifs", "sex")],
-    "real_blowjob": [("redgifs", "blowjob")],
-    "real_deepthroat": [("redgifs", "deepthroat")],
-    "real_handjob": [("redgifs", "handjob")],
-    "real_anal": [("redgifs", "anal")],
-    "real_cum": [("redgifs", "cumshot")],
-    "real_creampie": [("redgifs", "creampie")],
-    "real_facial": [("redgifs", "facial")],
-    "real_pussylick": [("redgifs", "pussy licking")],
-    "real_squirt": [("redgifs", "squirting")],
-    "real_solo": [("redgifs", "masturbation")],
-    "real_threesome": [("redgifs", "threesome")],
-    "real_lesbian": [("redgifs", "lesbian")],
-    "real_gay": [("redgifs", "gay")],
-    "real_doggy": [("redgifs", "doggystyle")],
-    "real_cowgirl": [("redgifs", "cowgirl")],
-    "real_spank": [("redgifs", "spanking")],
-    "real_boobs": [("redgifs", "tits")],
-    "real_ass": [("redgifs", "ass")],
-    "porn": [("nekobot", "pgif"), ("redgifs", "porn")],
+    # ---- random pools (RedGifs search is loose, so these are NOT categorized)
+    "hentai": [("danbooru", "sex"), ("danbooru", "fellatio"), ("danbooru", "yuri"), ("redgifs", "hentai")],
+    "real": [
+        ("redgifs", ""), ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"),
+        ("redgifs", "lesbian"), ("redgifs", "masturbation"), ("nekobot", "pgif"),
+    ],
 }
 ALIASES = {
-    "bj": "blowjob", "sex": "fuck", "lick": "pussylick", "creampie": "cum",
-    "lesbian": "yuri", "gay": "yaoi", "3some": "threesome_ffm", "smack": "spank",
-    "titfuck": "paizuri", "tentacles": "tentacle", "irl": "real_fuck",
+    "bj": "blowjob", "sex": "fuck", "lick": "pussylick", "3some": "threesome_ffm",
+    "lesbian": "yuri", "gay": "yaoi", "smack": "spank", "titfuck": "paizuri",
+    "tentacles": "tentacle", "irl": "real", "porn": "real", "doggystyle": "doggy",
 }
 
 # Caption sentences for `/react <name> <target>`. {a} = sender, {b} = target.
@@ -160,7 +176,8 @@ VERBS = {
     "tentacle": "{a} ties {b} up with tentacles",
     "neko": "{a} brings a neko for {b}",
     "hentai": "{a} shows {b} some hentai",
-    "porn": "{a} shows {b} some porn",
+    "footjob": "{a} gives {b} a footjob",
+    "real": "{a} shows {b} something real",
 }
 
 TRUTHS = [
@@ -229,7 +246,6 @@ TASKS: set[asyncio.Task] = set()
 CTX: "OrderedDict[str, dict]" = OrderedDict()  # data behind "Another" buttons
 CTX_MAX = 1000
 http: aiohttp.ClientSession  # created on startup
-RG_SEM: asyncio.Semaphore  # limits parallel redgifs calls
 RG = {"token": None}
 
 
@@ -264,15 +280,16 @@ async def rg_token(force: bool = False) -> str:
 
 
 async def rg_pick(tag: str) -> str | None:
-    async with RG_SEM:
+    if True:
         for attempt in range(2):
             tok = await rg_token(force=attempt == 1)
             params = {
-                "search_text": tag,
                 "order": random.choice(["trending", "latest"]),
                 "count": 40,
                 "page": random.randint(1, 3),
             }
+            if tag:
+                params["search_text"] = tag
             headers = {"User-Agent": UA, "Authorization": f"Bearer {tok}"}
             async with http.get("https://api.redgifs.com/v2/gifs/search", params=params, headers=headers) as r:
                 if r.status in (401, 403) and attempt == 0:
@@ -293,14 +310,15 @@ async def rg_pick(tag: str) -> str | None:
 
 async def fetch(src: Source) -> str | None:
     try:
-        if src.provider == "redgifs":
-            link = await rg_pick(src.tag)
-        else:
-            url_fn, pick = PROVIDERS[src.provider]
-            async with http.get(url_fn(src.tag)) as r:
-                if r.status != 200:
-                    raise ValueError(f"HTTP {r.status}")
-                link = pick(await r.json(content_type=None))
+        async with SEMS.get(src.provider) or contextlib.nullcontext():
+            if src.provider == "redgifs":
+                link = await rg_pick(src.tag)
+            else:
+                url_fn, pick = PROVIDERS[src.provider]
+                async with http.get(url_fn(src.tag)) as r:
+                    if r.status != 200:
+                        raise ValueError(f"HTTP {r.status}")
+                    link = pick(await r.json(content_type=None))
         if not isinstance(link, str) or not link.startswith("http"):
             raise ValueError("no link in response")
     except Exception as e:  # noqa: BLE001
@@ -444,14 +462,13 @@ def reaction_list() -> str:
     live = live_reactions()
     if not live:
         return "No reaction sources are up right now. Try again in a few minutes."
-    anime = sorted(n for n in live if not n.startswith("real_") and n != "porn")
-    real = sorted(n for n in live if n.startswith("real_") or n == "porn")
+    anime = sorted(n for n in live if n != "real")
     fmt = lambda names: ", ".join(f"<code>{n}</code>" for n in names)  # noqa: E731
     out = f"🔞 <b>{html.escape(BOT_NAME)}</b> · Reactions\n"
     if anime:
         out += f"\n<b>Anime / hentai</b>\n{fmt(anime)}\n"
-    if real:
-        out += f"\n<b>Real</b>\n{fmt(real)}\n"
+    if "real" in live:
+        out += "\n<b>Real (random)</b>\n<code>real</code>\n"
     out += (
         "\nUse: <code>/react &lt;name&gt;</code>"
         "\nAim it: <code>/react fuck @user</code> or reply to someone"
@@ -569,13 +586,13 @@ ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member"]
 
 
 async def on_startup(bot: Bot) -> None:
-    global http, RG_SEM
+    global http
     http = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=8),
         connector=aiohttp.TCPConnector(limit=50, ttl_dns_cache=300),
         headers={"User-Agent": "reactbot/1.0"},
     )
-    RG_SEM = asyncio.Semaphore(4)
+    SEMS.update({p: asyncio.Semaphore(n) for p, n in LIMITS.items()})
     spawn(health_loop())  # first probe runs in background so the port binds fast
     if BASE_URL:
         await bot.set_webhook(f"{BASE_URL}/webhook", secret_token=SECRET, allowed_updates=ALLOWED_UPDATES)

@@ -31,6 +31,5 @@ BOT_TOKEN=... ALLOWED_CHAT_ID=... python main.py
 Without a public URL the bot runs in polling mode.
 
 ## Sources
-purrbot.site, redgifs.com (anime/hentai + real, bot downloads and uploads these), nekobot.xyz, hmtai (best effort).
+purrbot.site (curated), danbooru (tag-accurate anime gifs, underage-tag filter), redgifs.com (only for random `real` and `hentai`), nekobot.xyz.
 Dead sources are dropped automatically by the health check. Watch the Render logs for `source DOWN` / `source REMOVED`.
-Reactions starting with `real_` are real (non-anime) content.
