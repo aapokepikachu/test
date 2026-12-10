@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import hashlib
 import html
+import json
 import logging
 import os
 import random
@@ -62,6 +63,9 @@ GELBOORU_USER_ID = os.getenv("GELBOORU_USER_ID", "")
 GELBOORU_API_KEY = os.getenv("GELBOORU_API_KEY", "")
 RULE34_USER_ID = os.getenv("RULE34_USER_ID", "")
 RULE34_API_KEY = os.getenv("RULE34_API_KEY", "")
+UPSTASH_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").rstrip("/")  # optional: keeps genders across restarts
+UPSTASH_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
+DATA_FILE = os.getenv("DATA_FILE", "data.json")  # fallback storage (wiped on Render free restarts)
 PROXY_HOSTS = ("redgifs.com",)  # signed / hotlink-protected: bot downloads, then uploads
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 
@@ -110,6 +114,18 @@ PROVIDERS = {
         lambda t: f"https://api.purrbot.site/v2/img/nsfw/{t}/gif",
         lambda d: None if d.get("error") else d["link"],
     ),
+    "purrbot_sfw": (
+        lambda t: f"https://api.purrbot.site/v2/img/sfw/{t}/gif",
+        lambda d: None if d.get("error") else d["link"],
+    ),
+    "nekosbest": (
+        lambda t: f"https://nekos.best/api/v2/{t}",
+        lambda d: d["results"][0]["url"],
+    ),
+    "otakugifs": (
+        lambda t: f"https://api.otakugifs.xyz/gif?reaction={t}",
+        lambda d: d["url"],
+    ),
     "nekobot": (
         lambda t: f"https://nekobot.xyz/api/image?type={t}",
         lambda d: d["message"] if d.get("success") else None,
@@ -146,6 +162,25 @@ SEMS: dict[str, asyncio.Semaphore] = {}
 # reaction -> [(provider, tag), ...]. Same reaction in several APIs = several sources.
 # Dead sources (and ones that only return static images) are dropped by the health check.
 REACTIONS = {
+    # ---- sweet / SFW (couples & friends): purrbot + nekos.best + otakugifs
+    "kiss": [("purrbot_sfw", "kiss"), ("nekosbest", "kiss"), ("otakugifs", "kiss")],
+    "peck": [("nekosbest", "peck")],
+    "hug": [("purrbot_sfw", "hug"), ("nekosbest", "hug"), ("otakugifs", "hug")],
+    "cuddle": [("purrbot_sfw", "cuddle"), ("nekosbest", "cuddle"), ("otakugifs", "cuddle")],
+    "pat": [("purrbot_sfw", "pat"), ("nekosbest", "pat"), ("otakugifs", "pat")],
+    "handhold": [("nekosbest", "handhold"), ("otakugifs", "handhold")],
+    "bite": [("purrbot_sfw", "bite"), ("nekosbest", "bite"), ("otakugifs", "bite")],
+    "lick": [("purrbot_sfw", "lick"), ("otakugifs", "lick")],
+    "nom": [("purrbot_sfw", "nom"), ("nekosbest", "nom"), ("otakugifs", "nom")],
+    "slap": [("purrbot_sfw", "slap"), ("nekosbest", "slap"), ("otakugifs", "slap")],
+    "poke": [("purrbot_sfw", "poke"), ("nekosbest", "poke"), ("otakugifs", "poke")],
+    "tickle": [("purrbot_sfw", "tickle"), ("nekosbest", "tickle"), ("otakugifs", "tickle")],
+    "feed": [("nekosbest", "feed")],
+    "nuzzle": [("otakugifs", "nuzzle")],
+    "blush": [("purrbot_sfw", "blush"), ("nekosbest", "blush"), ("otakugifs", "blush")],
+    "wink": [("nekosbest", "wink"), ("otakugifs", "wink")],
+    "dance": [("purrbot_sfw", "dance"), ("nekosbest", "dance"), ("otakugifs", "dance")],
+    "cry": [("purrbot_sfw", "cry"), ("nekosbest", "cry"), ("otakugifs", "cry")],
     # ---- anime / hentai (categorized: purrbot curated + danbooru tags)
     "fuck": [("purrbot", "fuck"), ("danbooru", "sex")],
     "blowjob": [("purrbot", "blowjob"), ("danbooru", "fellatio")],
@@ -191,8 +226,13 @@ for _name, _lst in REACTIONS.items():
         if RULE34_API_KEY and RULE34_USER_ID:
             _lst.append(("rule34", _tag))
 
+SFW_REACTIONS = {
+    "kiss", "peck", "hug", "cuddle", "pat", "handhold", "bite", "lick", "nom", "slap", "poke",
+    "tickle", "feed", "nuzzle", "blush", "wink", "dance", "cry",
+}  # these are sent without the spoiler blur
+
 ALIASES = {
-    "bj": "blowjob", "sex": "fuck", "lick": "pussylick", "3some": "threesome_ffm",
+    "bj": "blowjob", "sex": "fuck", "headpat": "pat", "smooch": "kiss", "hold": "handhold", "holdhands": "handhold", "boop": "poke", "snuggle": "cuddle", "eat": "nom", "3some": "threesome_ffm",
     "lesbian": "yuri", "gay": "yaoi", "smack": "spank", "titfuck": "paizuri",
     "tentacles": "tentacle", "irl": "real", "porn": "real", "doggystyle": "doggy",
 }
@@ -231,6 +271,24 @@ VERBS = {
     "neko": "{a} brings a neko for {b}",
     "hentai": "{a} shows {b} some hentai",
     "footjob": "{a} gives {b} a footjob",
+    "kiss": "{a} kisses {b}",
+    "peck": "{a} gives {b} a peck",
+    "hug": "{a} hugs {b}",
+    "cuddle": "{a} cuddles {b}",
+    "pat": "{a} pats {b}",
+    "handhold": "{a} holds {b}'s hand",
+    "bite": "{a} bites {b}",
+    "lick": "{a} licks {b}",
+    "nom": "{a} noms on {b}",
+    "slap": "{a} slaps {b}",
+    "poke": "{a} pokes {b}",
+    "tickle": "{a} tickles {b}",
+    "feed": "{a} feeds {b}",
+    "nuzzle": "{a} nuzzles {b}",
+    "blush": "{a} blushes at {b}",
+    "wink": "{a} winks at {b}",
+    "dance": "{a} dances with {b}",
+    "cry": "{a} cries on {b}'s shoulder",
     "real": "{a} shows {b} something real",
 }
 
@@ -493,6 +551,88 @@ async def download(link: str) -> bytes:
         return await r.read()
 
 
+# ----------------------------------------------------------------- gender
+GENDERS: dict[int, str] = {}  # telegram user id -> "m" / "f" / "o"
+USERNAMES: dict[str, int] = {}  # lowercase @username -> user id (so "@Zippo" can be matched)
+G_ICON = {"m": "♂️", "f": "♀️", "o": "⚧️"}
+G_WORDS = {
+    "male": "m", "m": "m", "boy": "m", "man": "m",
+    "female": "f", "f": "f", "girl": "f", "woman": "f",
+    "other": "o", "o": "o", "nb": "o", "nonbinary": "o",
+}
+
+
+async def upstash(*cmd):
+    headers = {"Authorization": f"Bearer {UPSTASH_TOKEN}"}
+    async with http.post(UPSTASH_URL, json=list(cmd), headers=headers) as r:
+        return (await r.json(content_type=None)).get("result")
+
+
+async def store_load() -> None:
+    try:
+        if UPSTASH_URL and UPSTASH_TOKEN:
+            g = await upstash("HGETALL", "genders") or []
+            u = await upstash("HGETALL", "usernames") or []
+            GENDERS.update({int(k): v for k, v in zip(g[::2], g[1::2])})
+            USERNAMES.update({k: int(v) for k, v in zip(u[::2], u[1::2])})
+        elif os.path.exists(DATA_FILE):
+            with open(DATA_FILE) as f:
+                d = json.load(f)
+            GENDERS.update({int(k): v for k, v in d.get("genders", {}).items()})
+            USERNAMES.update({k: int(v) for k, v in d.get("usernames", {}).items()})
+        log.info("loaded %d saved genders", len(GENDERS))
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not load genders: %s", e)
+
+
+async def store_save(uid: int, g: str | None, username: str | None) -> None:
+    uname = (username or "").lower()
+    if g:
+        GENDERS[uid] = g
+        if uname:
+            USERNAMES[uname] = uid
+    else:
+        GENDERS.pop(uid, None)
+    try:
+        if UPSTASH_URL and UPSTASH_TOKEN:
+            if g:
+                await upstash("HSET", "genders", str(uid), g)
+                if uname:
+                    await upstash("HSET", "usernames", uname, str(uid))
+            else:
+                await upstash("HDEL", "genders", str(uid))
+        else:
+            with open(DATA_FILE, "w") as f:
+                json.dump({"genders": GENDERS, "usernames": USERNAMES}, f)
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not save gender: %s", e)
+
+
+def learn_user(u) -> None:
+    if u and u.username:
+        USERNAMES.setdefault(u.username.lower(), u.id)
+
+
+def typed_gender(typed: str | None) -> str | None:
+    if not typed:
+        return None
+    uid = USERNAMES.get(typed.split()[0].lstrip("@").lower())
+    return GENDERS.get(uid) if uid else None
+
+
+def variant(name: str, ga: str | None, gb: str | None) -> str:
+    """Pick a GIF pool that matches the genders, when we know them."""
+    v = name
+    if name == "fuck" and ga and gb:
+        if ga == gb == "f":
+            v = "yuri"
+        elif ga == gb == "m":
+            v = "yaoi"
+    elif name == "solo" and ga == "m":
+        v = "solo_male"
+    return v if v in live_reactions() else name
+
+
 # --------------------------------------------------------------- handlers
 router = Router()
 router.message.filter(F.chat.id == CHAT_ID)  # all other chats are ignored silently
@@ -526,12 +666,16 @@ def sentence(name: str) -> str:
     return VERBS.get(name) or VERBS.get(name.removeprefix("real_")) or ("{a} " + name + "s {b}")
 
 
-def build_caption(name: str, sender: str, typed: str | None, reply_to: str | None) -> str:
-    a = html.escape(sender)
+def build_caption(name: str, sender: str, typed: str | None, reply_to: str | None,
+                  ga: str | None = None, gb: str | None = None) -> str:
+    def tag(g, text):
+        return f"{G_ICON[g]} {html.escape(text)}" if g in G_ICON else html.escape(text)
+
+    a = tag(ga, sender)
     if typed:
-        return sentence(name).format(a=a, b=html.escape(typed))
+        return sentence(name).format(a=a, b=tag(gb, typed))
     if reply_to:
-        return f"{a} → {name} → {html.escape(reply_to)}"
+        return f"{a} → {name} → {tag(gb, reply_to)}"
     return f"{a} · {name}"
 
 
@@ -539,27 +683,31 @@ def reaction_list() -> str:
     live = live_reactions()
     if not live:
         return "No reaction sources are up right now. Try again in a few minutes."
-    anime = sorted(n for n in live if n != "real")
+    sfw = sorted(n for n in live if n in SFW_REACTIONS)
+    anime = sorted(n for n in live if n not in SFW_REACTIONS and n != "real")
     fmt = lambda names: ", ".join(f"<code>{n}</code>" for n in names)  # noqa: E731
     out = f"🔞 <b>{html.escape(BOT_NAME)}</b> · Reactions\n"
+    if sfw:
+        out += f"\n<b>Sweet / SFW</b>\n{fmt(sfw)}\n"
     if anime:
-        out += f"\n<b>Anime / hentai</b>\n{fmt(anime)}\n"
+        out += f"\n<b>Anime / hentai (NSFW)</b>\n{fmt(anime)}\n"
     if "real" in live:
-        out += "\n<b>Real (random)</b>\n<code>real</code>\n"
+        out += "\n<b>Real (random, couples)</b>\n<code>real</code>\n"
     out += (
         "\nUse: <code>/react &lt;name&gt;</code>"
         "\nAim it: <code>/react fuck @user</code> or reply to someone"
         "\nRandom: <code>/react random</code>"
+        "\nGender: <code>/gender male|female|other</code>"
         "\nGames: /truth /dare"
     )
     return out
 
 
-async def send_media(anchor: Message, link: str, caption: str, kb: InlineKeyboardMarkup) -> None:
+async def send_media(anchor: Message, link: str, caption: str, kb: InlineKeyboardMarkup, spoiler: bool) -> None:
     media = link
     if needs_proxy(link):
         media = BufferedInputFile(await download(link), filename="reaction.mp4")
-    kw = {"caption": caption, "has_spoiler": SPOILER, "reply_markup": kb}
+    kw = {"caption": caption, "has_spoiler": spoiler, "reply_markup": kb}
     if animated(link):
         await anchor.reply_animation(media, **kw)
     else:
@@ -573,11 +721,33 @@ async def deliver(anchor: Message, name: str, caption: str, ctx: dict) -> bool:
         if not link:
             break
         try:
-            await send_media(anchor, link, caption, kb)
+            await send_media(anchor, link, caption, kb, SPOILER and name not in SFW_REACTIONS)
             return True
         except Exception as e:  # noqa: BLE001
             log.warning("send failed for %s: %s", link, e)
     return False
+
+
+@router.message(Command("gender"))
+async def gender_cmd(m: Message, command: CommandObject) -> None:
+    if not m.from_user:
+        return
+    uid, arg = m.from_user.id, (command.args or "").strip().lower()
+    if not arg:
+        cur = G_ICON.get(GENDERS.get(uid), "not set")
+        await m.reply(f"Your gender: {cur}\nSet it: <code>/gender male</code>, <code>female</code>, <code>other</code> or <code>clear</code>")
+    elif arg == "clear":
+        await store_save(uid, None, m.from_user.username)
+        await m.reply("Cleared.")
+    elif arg in G_WORDS:
+        g = G_WORDS[arg]
+        await store_save(uid, g, m.from_user.username)
+        await m.reply(
+            f"Saved {G_ICON[g]}. It shows next to your name in reactions, and picks matching GIFs "
+            "(female + female gives yuri, male + male gives yaoi)."
+        )
+    else:
+        await m.reply("Use: <code>/gender male</code>, <code>female</code>, <code>other</code> or <code>clear</code>")
 
 
 @router.message(Command("sources"))
@@ -610,10 +780,18 @@ async def react(m: Message, command: CommandObject) -> None:
     typed = " ".join(raw[1:]).strip().lstrip("@").strip() or None  # /react fuck @Zippo -> "Zippo"
     reply_to = target.from_user.full_name if (target and target.from_user and not typed) else None
 
+    learn_user(m.from_user)
+    learn_user(target.from_user if target else None)
+    ga = GENDERS.get(m.from_user.id) if m.from_user else None
+    if typed:
+        gb = typed_gender(typed)
+    else:
+        gb = GENDERS.get(target.from_user.id) if (target and target.from_user) else None
+
     anchor = m if typed else (target or m)
-    caption = build_caption(name, sender, typed, reply_to)
-    ctx = {"kind": "react", "name": name, "typed": typed, "reply_to": reply_to}
-    if not await deliver(anchor, name, caption, ctx):
+    caption = build_caption(name, sender, typed, reply_to, ga, gb)
+    ctx = {"kind": "react", "name": name, "typed": typed, "reply_to": reply_to, "gb": gb}
+    if not await deliver(anchor, variant(name, ga, gb), caption, ctx):
         await m.reply("Couldn't fetch that one right now. Try again.")
 
 
@@ -659,8 +837,9 @@ async def again(cb: CallbackQuery) -> None:
 
     if ctx["kind"] == "react":
         sender = cb.from_user.full_name
-        caption = build_caption(ctx["name"], sender, ctx["typed"], ctx["reply_to"])
-        if not await deliver(anchor, ctx["name"], caption, dict(ctx)):
+        ga, gb = GENDERS.get(cb.from_user.id), ctx.get("gb")
+        caption = build_caption(ctx["name"], sender, ctx["typed"], ctx["reply_to"], ga, gb)
+        if not await deliver(anchor, variant(ctx["name"], ga, gb), caption, dict(ctx)):
             await anchor.answer("Couldn't fetch another one right now.")
     else:
         prompt = pick_prompt(ctx["kind"], ctx.get("last"))
@@ -680,6 +859,7 @@ async def on_startup(bot: Bot) -> None:
         headers={"User-Agent": "reactbot/1.0"},
     )
     SEMS.update({p: asyncio.Semaphore(n) for p, n in LIMITS.items()})
+    spawn(store_load())
     spawn(health_loop())  # first probe runs in background so the port binds fast
     if BASE_URL:
         await bot.set_webhook(f"{BASE_URL}/webhook", secret_token=SECRET, allowed_updates=ALLOWED_UPDATES)
