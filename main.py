@@ -26,6 +26,8 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
     BufferedInputFile,
     CallbackQuery,
     ChatMemberUpdated,
@@ -171,7 +173,7 @@ REACTIONS = {
     "handhold": [("nekosbest", "handhold"), ("otakugifs", "handhold")],
     "bite": [("purrbot_sfw", "bite"), ("nekosbest", "bite"), ("otakugifs", "bite")],
     "lick": [("purrbot_sfw", "lick"), ("otakugifs", "lick")],
-    "nom": [("purrbot_sfw", "nom"), ("nekosbest", "nom"), ("otakugifs", "nom")],
+    "nom": [("nekosbest", "nom"), ("otakugifs", "nom")],
     "slap": [("purrbot_sfw", "slap"), ("nekosbest", "slap"), ("otakugifs", "slap")],
     "poke": [("purrbot_sfw", "poke"), ("nekosbest", "poke"), ("otakugifs", "poke")],
     "tickle": [("purrbot_sfw", "tickle"), ("nekosbest", "tickle"), ("otakugifs", "tickle")],
@@ -193,7 +195,6 @@ REACTIONS = {
     "creampie": [("danbooru", "cum_in_pussy")],
     "facial": [("danbooru", "facial")],
     "pussylick": [("purrbot", "pussylick"), ("danbooru", "cunnilingus")],
-    "squirt": [("danbooru", "squirting")],
     "solo": [("purrbot", "solo"), ("danbooru", "masturbation")],
     "solo_male": [("purrbot", "solo_male")],
     "doggy": [("danbooru", "doggystyle")],
@@ -207,8 +208,13 @@ REACTIONS = {
     "tentacle": [("danbooru", "tentacles")],
     "spank": [("danbooru", "spanking")],
     "neko": [("purrbot", "neko")],
-    # ---- random pools (RedGifs search is loose, so these are NOT categorized)
-    "hentai": [("danbooru", "sex"), ("danbooru", "fellatio"), ("danbooru", "yuri"), ("redgifs", "hentai")],
+    # ---- random pools (RedGifs search is loose, so `real` is NOT categorized)
+    "hentai": [  # anime only (random): danbooru tags + purrbot
+        ("danbooru", "sex"), ("danbooru", "fellatio"), ("danbooru", "yuri"), ("danbooru", "anal"),
+        ("danbooru", "cum"), ("danbooru", "cunnilingus"), ("danbooru", "futanari"), ("danbooru", "paizuri"),
+        ("purrbot", "fuck"), ("purrbot", "blowjob"), ("purrbot", "anal"), ("purrbot", "cum"),
+        ("purrbot", "pussylick"),
+    ],
     "real": [  # couples only
         ("redgifs", "sex"), ("redgifs", "blowjob"), ("redgifs", "anal"), ("redgifs", "cumshot"), ("redgifs", "cum"),
         ("redgifs", "handjob"), ("redgifs", "doggystyle"), ("redgifs", "cowgirl"),
@@ -246,7 +252,7 @@ VERBS = {
     "handjob": "{a} gives {b} a handjob",
     "anal": "{a} fucks {b} in the ass",
     "cum": "{a} cums on {b}",
-    "creampie": "{a} fills {b} up",
+    "creampie": "{a} creampies {b}",
     "facial": "{a} cums on {b}'s face",
     "pussylick": "{a} licks {b}'s pussy",
     "squirt": "{a} makes {b} squirt",
@@ -265,7 +271,7 @@ VERBS = {
     "spank": "{a} spanks {b}",
     "boobs": "{a} grabs {b}'s tits",
     "ass": "{a} slaps {b}'s ass",
-    "paizuri": "{a} gets a titfuck from {b}",
+    "paizuri": "{a} gives {b} a titfuck",
     "futa": "{a} and {b} go futa",
     "tentacle": "{a} ties {b} up with tentacles",
     "neko": "{a} brings a neko for {b}",
@@ -290,6 +296,32 @@ VERBS = {
     "dance": "{a} dances with {b}",
     "cry": "{a} cries on {b}'s shoulder",
     "real": "{a} shows {b} something real",
+}
+
+# Who does what, by gender. ("doer", "m") = the doer is male. Used only for a male + female pair:
+# if the sender is the receiver, the PASSIVE sentence is used, e.g. she sends
+# `/react creampie @him` -> "her gets creampied by him".
+ROLES = {
+    "fuck": ("doer", "m"), "anal": ("doer", "m"), "creampie": ("doer", "m"), "cum": ("doer", "m"),
+    "facial": ("doer", "m"), "doggy": ("doer", "m"),
+    "blowjob": ("doer", "f"), "deepthroat": ("doer", "f"), "handjob": ("doer", "f"),
+    "footjob": ("doer", "f"), "paizuri": ("doer", "f"), "cowgirl": ("doer", "f"),
+    "pussylick": ("receiver", "f"),
+}
+PASSIVE = {
+    "fuck": "{a} gets fucked by {b}",
+    "anal": "{a} gets fucked in the ass by {b}",
+    "creampie": "{a} gets creampied by {b}",
+    "cum": "{a} gets cummed on by {b}",
+    "facial": "{a} gets a facial from {b}",
+    "doggy": "{a} gets taken doggystyle by {b}",
+    "blowjob": "{a} gets a blowjob from {b}",
+    "deepthroat": "{a} gets deepthroated by {b}",
+    "handjob": "{a} gets a handjob from {b}",
+    "footjob": "{a} gets a footjob from {b}",
+    "paizuri": "{a} gets a titfuck from {b}",
+    "cowgirl": "{a} gets ridden by {b}",
+    "pussylick": "{a} gets licked by {b}",
 }
 
 TRUTHS = [
@@ -392,6 +424,13 @@ async def rg_token(force: bool = False) -> str:
     return RG["token"]
 
 
+REAL_STRICT = env_bool("REAL_STRICT", True)  # require a "partner" tag, not just "no solo tag"
+PARTNER_TAGS = {
+    "couple", "couples", "amateur couple", "sex", "fuck", "fucking", "fucked", "blowjob", "blowjobs", "bj",
+    "anal", "anal sex", "doggystyle", "doggy style", "cowgirl", "reverse cowgirl", "riding", "creampie",
+    "facial", "pov", "pov sex", "missionary", "deepthroat", "handjob", "cumshot", "cum", "hardcore",
+    "threesome", "rough sex", "sucking", "hotwife", "cuckold", "pussy fucking",
+}
 SOLO_TAGS = {
     "solo", "solo female", "solo girl", "solo male", "masturbation", "masturbating", "selfie",
     "striptease", "tease", "teasing", "vibrator", "dildo", "toy", "toys", "webcam", "cam", "onlyfans",
@@ -400,7 +439,7 @@ SOLO_TAGS = {
 
 async def rg_pick(tag: str) -> str | None:
     page = random.randint(1, 8)  # deep pages = more variety than only the top results
-    for attempt in range(3):
+    for attempt in range(4):
         tok = await rg_token(force=attempt == 1)
         params = {"order": random.choice(["trending", "latest"]), "count": 40, "page": page}
         if tag:
@@ -414,8 +453,11 @@ async def rg_pick(tag: str) -> str | None:
             data = await r.json(content_type=None)
         urls = []
         for g in data.get("gifs") or []:
-            if SOLO_TAGS & {str(t).lower() for t in (g.get("tags") or [])}:
+            gtags = {str(t).lower() for t in (g.get("tags") or [])}
+            if SOLO_TAGS & gtags:
                 continue  # couples only
+            if REAL_STRICT and not (PARTNER_TAGS & gtags):
+                continue
             u = g.get("urls") or {}
             link = u.get("sd") or u.get("hd")
             if link:
@@ -585,20 +627,20 @@ async def store_load() -> None:
         log.warning("could not load genders: %s", e)
 
 
-async def store_save(uid: int, g: str | None, username: str | None) -> None:
-    uname = (username or "").lower()
+async def store_save(uid: int, g: str | None, user) -> None:
+    keys = user_keys(user)
     if g:
         GENDERS[uid] = g
-        if uname:
-            USERNAMES[uname] = uid
+        for k in keys:
+            USERNAMES[k] = uid
     else:
         GENDERS.pop(uid, None)
     try:
         if UPSTASH_URL and UPSTASH_TOKEN:
             if g:
                 await upstash("HSET", "genders", str(uid), g)
-                if uname:
-                    await upstash("HSET", "usernames", uname, str(uid))
+                for k in keys:
+                    await upstash("HSET", "usernames", k, str(uid))
             else:
                 await upstash("HDEL", "genders", str(uid))
         else:
@@ -608,16 +650,27 @@ async def store_save(uid: int, g: str | None, username: str | None) -> None:
         log.warning("could not save gender: %s", e)
 
 
+def user_keys(u) -> list[str]:
+    """Lookup keys for a user: @username, full name, first name (all lowercase)."""
+    keys = [u.username, u.full_name, u.first_name]
+    return [k.strip().lower() for k in keys if k and k.strip()]
+
+
 def learn_user(u) -> None:
-    if u and u.username:
-        USERNAMES.setdefault(u.username.lower(), u.id)
+    if u:
+        for k in user_keys(u):
+            USERNAMES.setdefault(k, u.id)
 
 
 def typed_gender(typed: str | None) -> str | None:
     if not typed:
         return None
-    uid = USERNAMES.get(typed.split()[0].lstrip("@").lower())
-    return GENDERS.get(uid) if uid else None
+    t = typed.lstrip("@").strip().lower()
+    for key in (t, t.split()[0] if t else ""):
+        uid = USERNAMES.get(key)
+        if uid:
+            return GENDERS.get(uid)
+    return None
 
 
 def variant(name: str, ga: str | None, gb: str | None) -> str:
@@ -666,16 +719,24 @@ def sentence(name: str) -> str:
     return VERBS.get(name) or VERBS.get(name.removeprefix("real_")) or ("{a} " + name + "s {b}")
 
 
-def build_caption(name: str, sender: str, typed: str | None, reply_to: str | None,
+def template_for(name: str, ga: str | None, gb: str | None) -> str:
+    t = sentence(name)
+    if {ga, gb} == {"m", "f"} and name in ROLES and name in PASSIVE:
+        role, g = ROLES[name]
+        sender_is_doer = (ga == g) if role == "doer" else (ga != g)
+        if not sender_is_doer:
+            t = PASSIVE[name]
+    return t
+
+
+def build_caption(name: str, sender: str, other: str | None,
                   ga: str | None = None, gb: str | None = None) -> str:
     def tag(g, text):
         return f"{G_ICON[g]} {html.escape(text)}" if g in G_ICON else html.escape(text)
 
     a = tag(ga, sender)
-    if typed:
-        return sentence(name).format(a=a, b=tag(gb, typed))
-    if reply_to:
-        return f"{a} → {name} → {tag(gb, reply_to)}"
+    if other:
+        return template_for(name, ga, gb).format(a=a, b=tag(gb, other))
     return f"{a} · {name}"
 
 
@@ -737,11 +798,11 @@ async def gender_cmd(m: Message, command: CommandObject) -> None:
         cur = G_ICON.get(GENDERS.get(uid), "not set")
         await m.reply(f"Your gender: {cur}\nSet it: <code>/gender male</code>, <code>female</code>, <code>other</code> or <code>clear</code>")
     elif arg == "clear":
-        await store_save(uid, None, m.from_user.username)
+        await store_save(uid, None, m.from_user)
         await m.reply("Cleared.")
     elif arg in G_WORDS:
         g = G_WORDS[arg]
-        await store_save(uid, g, m.from_user.username)
+        await store_save(uid, g, m.from_user)
         await m.reply(
             f"Saved {G_ICON[g]}. It shows next to your name in reactions, and picks matching GIFs "
             "(female + female gives yuri, male + male gives yaoi)."
@@ -760,39 +821,61 @@ async def sources_status(m: Message) -> None:
     await m.reply("\n".join(lines)[:3900])
 
 
+async def run_reaction(m: Message, name_in: str, rest: list[str]) -> None:
+    live = live_reactions()
+    name = ALIASES.get(name_in, name_in)
+    if name == "random" and live:
+        name = random.choice(list(live))
+    if name not in live:
+        if name_in in REACTIONS or name_in in ALIASES:
+            await m.reply("That one is offline right now. Try another, or /react for the list.")
+        else:
+            await m.reply("Unknown reaction. Send /react to see the list.")
+        return
+
+    target = m.reply_to_message
+    sender = m.from_user.full_name if m.from_user else "Someone"
+    typed = " ".join(rest).strip().lstrip("@").strip() or None  # "/fuck @Zippo" -> "Zippo"
+
+    learn_user(m.from_user)
+    learn_user(target.from_user if target else None)
+    ga = GENDERS.get(m.from_user.id) if m.from_user else None
+
+    # who is the other person? 1) tapped mention (works without a username)
+    # 2) typed name / @username  3) the message being replied to
+    mention = next((e.user for e in (m.entities or []) if e.type == "text_mention" and e.user), None)
+    other, gb = None, None
+    if mention:
+        learn_user(mention)
+        other, gb = mention.full_name, GENDERS.get(mention.id)
+    elif typed:
+        other, gb = typed, typed_gender(typed)
+    elif target and target.from_user:
+        other, gb = target.from_user.full_name, GENDERS.get(target.from_user.id)
+
+    anchor = m if (typed or mention) else (target or m)
+    caption = build_caption(name, sender, other, ga, gb)
+    ctx = {"kind": "react", "name": name, "other": other, "gb": gb}
+    if not await deliver(anchor, variant(name, ga, gb), caption, ctx):
+        await m.reply("Couldn't fetch that one right now. Try again.")
+
+
 @router.message(Command("react"))
 async def react(m: Message, command: CommandObject) -> None:
     raw = (command.args or "").split()
     if not raw:
         await m.reply(reaction_list())
         return
+    await run_reaction(m, raw[0].lower(), raw[1:])
 
-    live = live_reactions()
-    name = ALIASES.get(raw[0].lower(), raw[0].lower())
-    if name == "random" and live:
-        name = random.choice(list(live))
-    if name not in live:
-        await m.reply("Unknown or offline reaction. Send /react to see the list.")
-        return
 
-    target = m.reply_to_message
-    sender = m.from_user.full_name if m.from_user else "Someone"
-    typed = " ".join(raw[1:]).strip().lstrip("@").strip() or None  # /react fuck @Zippo -> "Zippo"
-    reply_to = target.from_user.full_name if (target and target.from_user and not typed) else None
+# Quick commands: /kiss /pat /fuck ... (same as /react <name>), reply to someone or add a name.
+QUICK = [*REACTIONS, *ALIASES, "random"]
 
-    learn_user(m.from_user)
-    learn_user(target.from_user if target else None)
-    ga = GENDERS.get(m.from_user.id) if m.from_user else None
-    if typed:
-        gb = typed_gender(typed)
-    else:
-        gb = GENDERS.get(target.from_user.id) if (target and target.from_user) else None
 
-    anchor = m if typed else (target or m)
-    caption = build_caption(name, sender, typed, reply_to, ga, gb)
-    ctx = {"kind": "react", "name": name, "typed": typed, "reply_to": reply_to, "gb": gb}
-    if not await deliver(anchor, variant(name, ga, gb), caption, ctx):
-        await m.reply("Couldn't fetch that one right now. Try again.")
+@router.message(Command(*QUICK))
+async def quick(m: Message, command: CommandObject) -> None:
+    await run_reaction(m, command.command.lower(), (command.args or "").split())
 
 
 def pick_prompt(kind: str, last: str | None = None) -> str:
@@ -838,7 +921,7 @@ async def again(cb: CallbackQuery) -> None:
     if ctx["kind"] == "react":
         sender = cb.from_user.full_name
         ga, gb = GENDERS.get(cb.from_user.id), ctx.get("gb")
-        caption = build_caption(ctx["name"], sender, ctx["typed"], ctx["reply_to"], ga, gb)
+        caption = build_caption(ctx["name"], sender, ctx["other"], ga, gb)
         if not await deliver(anchor, variant(ctx["name"], ga, gb), caption, dict(ctx)):
             await anchor.answer("Couldn't fetch another one right now.")
     else:
@@ -860,6 +943,15 @@ async def on_startup(bot: Bot) -> None:
     )
     SEMS.update({p: asyncio.Semaphore(n) for p, n in LIMITS.items()})
     spawn(store_load())
+    try:
+        menu = [("react", "list reactions"), ("kiss", "kiss someone"), ("hug", "hug someone"),
+                ("pat", "pat someone"), ("fuck", "nsfw"), ("blowjob", "nsfw"), ("real", "random real couple"),
+                ("hentai", "random anime"), ("truth", "truth question"), ("dare", "dare"),
+                ("gender", "save your gender")]
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in menu],
+                                  scope=BotCommandScopeChat(chat_id=CHAT_ID))
+    except TelegramAPIError as e:
+        log.warning("could not set command menu: %s", e)
     spawn(health_loop())  # first probe runs in background so the port binds fast
     if BASE_URL:
         await bot.set_webhook(f"{BASE_URL}/webhook", secret_token=SECRET, allowed_updates=ALLOWED_UPDATES)
