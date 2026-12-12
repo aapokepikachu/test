@@ -157,8 +157,8 @@ PROVIDERS = {
 AUTH = {}
 if DANBOORU_LOGIN and DANBOORU_API_KEY:  # optional: avoids shared-IP rate limits
     AUTH["danbooru"] = aiohttp.BasicAuth(DANBOORU_LOGIN, DANBOORU_API_KEY)
-LIMITS = {"redgifs": 4, "danbooru": 1, "gelbooru": 2, "rule34": 2}  # parallel requests per provider
-SPACING = {"danbooru": 0.5, "gelbooru": 0.3, "rule34": 0.3}  # pause after each request (rate limits)
+LIMITS = {"redgifs": 4, "danbooru": 1, "gelbooru": 1, "rule34": 1}  # parallel requests per provider
+SPACING = {"danbooru": 0.5, "gelbooru": 1.2, "rule34": 1.0}  # pause after each request (rate limits)
 SEMS: dict[str, asyncio.Semaphore] = {}
 
 # reaction -> [(provider, tag), ...]. Same reaction in several APIs = several sources.
@@ -811,6 +811,31 @@ async def gender_cmd(m: Message, command: CommandObject) -> None:
         await m.reply("Use: <code>/gender male</code>, <code>female</code>, <code>other</code> or <code>clear</code>")
 
 
+@router.message(Command("help", "start"))
+async def help_cmd(m: Message) -> None:
+    await m.reply(
+        f"🔞 <b>{html.escape(BOT_NAME)}</b> · Help\n"
+        "\n<b>Reactions</b>\n"
+        "/react → list every reaction\n"
+        "/react &lt;name&gt; → send a GIF, e.g. <code>/react kiss</code>\n"
+        "/&lt;name&gt; → quick version: /kiss /hug /pat /fuck /blowjob /real /hentai ...\n"
+        "/react random → a random one\n"
+        "\n<b>Aim it at someone</b>\n"
+        "• Reply to their message, then send <code>/pat</code>\n"
+        "• Or add a name: <code>/pat @user</code>\n"
+        "• No username? Reply to them, or pick their name from Telegram's @ list\n"
+        "• Tap 🔁 Another under any GIF for a new one\n"
+        "\n<b>Gender</b>\n"
+        "/gender male | female | other | clear\n"
+        "Shows an icon next to your name, picks matching GIFs and fixes who-does-what in the text\n"
+        "\n<b>Games</b>\n"
+        "/truth /dare (add @name or reply to aim it)\n"
+        "\n<b>Other</b>\n"
+        "/sources → which GIF sources are up\n"
+        "/help → this message"
+    )
+
+
 @router.message(Command("sources"))
 async def sources_status(m: Message) -> None:
     down = [s for lst in SOURCES.values() for s in lst if not s.ok]
@@ -947,7 +972,7 @@ async def on_startup(bot: Bot) -> None:
         menu = [("react", "list reactions"), ("kiss", "kiss someone"), ("hug", "hug someone"),
                 ("pat", "pat someone"), ("fuck", "nsfw"), ("blowjob", "nsfw"), ("real", "random real couple"),
                 ("hentai", "random anime"), ("truth", "truth question"), ("dare", "dare"),
-                ("gender", "save your gender")]
+                ("gender", "save your gender"), ("help", "all commands")]
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in menu],
                                   scope=BotCommandScopeChat(chat_id=CHAT_ID))
     except TelegramAPIError as e:
