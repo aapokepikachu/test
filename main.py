@@ -68,6 +68,8 @@ RULE34_API_KEY = os.getenv("RULE34_API_KEY", "")
 UPSTASH_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").rstrip("/")  # optional: keeps genders across restarts
 UPSTASH_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
 DATA_FILE = os.getenv("DATA_FILE", "data.json")  # fallback storage (wiped on Render free restarts)
+DISABLED = {p.strip().lower() for p in os.getenv("DISABLED_PROVIDERS", "").split(",") if p.strip()}
+DANBOORU_MP4 = env_bool("DANBOORU_MP4", True)  # extra pool: Danbooru .mp4 animations (Telegram can't play webm)
 PROXY_HOSTS = ("redgifs.com",)  # signed / hotlink-protected: bot downloads, then uploads
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 
@@ -84,7 +86,7 @@ BLOCKED_TAGS = {
 }
 
 
-def booru_pick(posts) -> str | None:
+def booru_pick(posts, exts: tuple | None = None) -> str | None:
     """Pick a usable media link from a booru response (list of posts)."""
     if isinstance(posts, dict):  # gelbooru wraps posts in {"post": [...]}; errors are dicts too
         if "post" not in posts:
@@ -99,7 +101,9 @@ def booru_pick(posts) -> str | None:
             why["no_url"] += 1
         elif (p.get("file_size") or 0) > 15_000_000:
             why["too_big"] += 1
-        elif ANIMATED_ONLY and not animated(link):
+        elif exts and not urlparse(link).path.lower().endswith(exts):
+            why["static"] += 1
+        elif not exts and ANIMATED_ONLY and not animated(link):
             why["static"] += 1
         elif BLOCKED_TAGS & set((p.get("tag_string") or p.get("tags") or "").split()):
             why["blocked"] += 1
@@ -139,6 +143,13 @@ PROVIDERS = {
         ),
         booru_pick,
     ),
+    "danbooru_mp4": (  # same site + same rate limit, but the .mp4 animations
+        lambda t, page=None: (
+            f"https://danbooru.donmai.us/posts.json?tags=animated+{t}&limit=20"
+            f"&page={page or random.randint(1, 10)}"
+        ),
+        lambda d: booru_pick(d, (".mp4",)),
+    ),
     "gelbooru": (  # needs free API key (GELBOORU_*)
         lambda t: (
             "https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=50"
@@ -155,11 +166,13 @@ PROVIDERS = {
     ),
 }
 AUTH = {}
-if DANBOORU_LOGIN and DANBOORU_API_KEY:  # optional: avoids shared-IP rate limits
+if DANBOORU_LOGIN and DANBOORU_API_KEY:  # also used for danbooru_mp4  # optional: avoids shared-IP rate limits
     AUTH["danbooru"] = aiohttp.BasicAuth(DANBOORU_LOGIN, DANBOORU_API_KEY)
 LIMITS = {"redgifs": 4, "danbooru": 1, "gelbooru": 1, "rule34": 1}  # parallel requests per provider
 SPACING = {"danbooru": 0.5, "gelbooru": 1.2, "rule34": 1.0}  # pause after each request (rate limits)
 SEMS: dict[str, asyncio.Semaphore] = {}
+SHARED = {"danbooru_mp4": "danbooru"}  # providers that share one site's limits / login
+COOLDOWN: dict[str, float] = {}  # provider -> monotonic time until which we leave it alone (after 429)
 
 # reaction -> [(provider, tag), ...]. Same reaction in several APIs = several sources.
 # Dead sources (and ones that only return static images) are dropped by the health check.
@@ -227,6 +240,8 @@ for _name, _lst in REACTIONS.items():
     for _prov, _tag in list(_lst):
         if _prov != "danbooru":
             continue
+        if DANBOORU_MP4:
+            _lst.append(("danbooru_mp4", _tag))
         if GELBOORU_API_KEY and GELBOORU_USER_ID:
             _lst.append(("gelbooru", _tag))
         if RULE34_API_KEY and RULE34_USER_ID:
@@ -383,7 +398,7 @@ class Source:
 
 
 SOURCES: dict[str, list[Source]] = {
-    r: [Source(p, t, r) for p, t in lst] for r, lst in REACTIONS.items()
+    r: [Source(p, t, r) for p, t in lst if p not in DISABLED] for r, lst in REACTIONS.items()
 }
 CACHE: dict[str, deque] = {r: deque(maxlen=CACHE_SIZE) for r in REACTIONS}  # (link, timestamp)
 FILLING: set[str] = set()
@@ -469,8 +484,13 @@ async def rg_pick(tag: str) -> str | None:
 
 
 async def fetch(src: Source) -> str | None:
+    key = SHARED.get(src.provider, src.provider)
+    if time.monotonic() < COOLDOWN.get(key, 0):
+        return None  # provider told us to slow down; leave it alone for a while
     try:
-        async with SEMS.get(src.provider) or contextlib.nullcontext():
+        async with SEMS.get(key) or contextlib.nullcontext():
+            if time.monotonic() < COOLDOWN.get(key, 0):
+                return None  # cooldown started while we waited in the queue
             if src.provider == "redgifs":
                 link = await rg_pick(src.tag)
             else:
@@ -478,11 +498,13 @@ async def fetch(src: Source) -> str | None:
                 first_page = False
                 for attempt in range(2):
                     url = url_fn(src.tag, 1) if first_page else url_fn(src.tag)
-                    async with http.get(url, auth=AUTH.get(src.provider)) as r:
+                    async with http.get(url, auth=AUTH.get(key)) as r:
                         if r.status == 429 and attempt == 0:  # rate limited: wait once, retry
                             wait = float(r.headers.get("Retry-After", 2) or 2)
                             await asyncio.sleep(min(wait, 5))
                             continue
+                        if r.status == 429:
+                            COOLDOWN[key] = time.monotonic() + 120
                         if r.status != 200:
                             body = (await r.text())[:100].replace("\n", " ")
                             raise ValueError(f"HTTP {r.status} {body}")
@@ -494,7 +516,7 @@ async def fetch(src: Source) -> str | None:
                                 continue
                             raise
                     break
-            await asyncio.sleep(SPACING.get(src.provider, 0))
+            await asyncio.sleep(SPACING.get(key, 0))
         if not isinstance(link, str) or not link.startswith("http"):
             raise ValueError("no link in response")
     except Exception as e:  # noqa: BLE001
@@ -514,7 +536,8 @@ def cache_put(reaction: str, link: str) -> None:
 
 async def probe(src: Source) -> None:
     """Health check: source must yield a usable link within 3 tries."""
-    for _ in range(2):
+    key = SHARED.get(src.provider, src.provider)
+    for _ in range(1 if SPACING.get(key, 0) >= 1 else 2):
         link = await fetch(src)
         if link and good(link):
             if not src.ok:
@@ -522,6 +545,8 @@ async def probe(src: Source) -> None:
             src.ok = True
             cache_put(src.reaction, link)
             return
+    if time.monotonic() < COOLDOWN.get(key, 0):
+        return  # rate limited, not broken: keep the source, try again next health check
     if src.ok:
         log.warning("source REMOVED %s/%s (%s)", src.provider, src.tag, src.last_error or "no usable link")
     src.ok = False
@@ -754,8 +779,12 @@ def reaction_list() -> str:
         out += f"\n<b>Anime / hentai (NSFW)</b>\n{fmt(anime)}\n"
     if "real" in live:
         out += "\n<b>Real (random, couples)</b>\n<code>real</code>\n"
+    off = sorted(n for n in REACTIONS if n not in live)
+    if off:
+        out += f"\n<b>Offline right now</b>\n{fmt(off)}\n"
     out += (
-        "\nUse: <code>/react &lt;name&gt;</code>"
+        "\nShortcuts: " + ", ".join(f"<code>{a}</code>" for a in ALIASES) + "\n"
+        "Use: <code>/react &lt;name&gt;</code> or just <code>/&lt;name&gt;</code> (e.g. /kiss)"
         "\nAim it: <code>/react fuck @user</code> or reply to someone"
         "\nRandom: <code>/react random</code>"
         "\nGender: <code>/gender male|female|other</code>"
@@ -811,28 +840,42 @@ async def gender_cmd(m: Message, command: CommandObject) -> None:
         await m.reply("Use: <code>/gender male</code>, <code>female</code>, <code>other</code> or <code>clear</code>")
 
 
+def command_groups() -> tuple[list[str], list[str], list[str]]:
+    sfw = [n for n in REACTIONS if n in SFW_REACTIONS]
+    pools = [n for n in ("hentai", "real") if n in REACTIONS]
+    nsfw = [n for n in REACTIONS if n not in SFW_REACTIONS and n not in pools]
+    return sfw, nsfw, pools
+
+
 @router.message(Command("help", "start"))
 async def help_cmd(m: Message) -> None:
+    live = live_reactions()
+    sfw, nsfw, pools = command_groups()
+    fmt = lambda names: " ".join(f"/{n}" + ("" if n in live else "✗") for n in names)  # noqa: E731
+    aliases = ", ".join(f"/{a} = {b}" for a, b in ALIASES.items())
     await m.reply(
-        f"🔞 <b>{html.escape(BOT_NAME)}</b> · Help\n"
-        "\n<b>Reactions</b>\n"
-        "/react → list every reaction\n"
-        "/react &lt;name&gt; → send a GIF, e.g. <code>/react kiss</code>\n"
-        "/&lt;name&gt; → quick version: /kiss /hug /pat /fuck /blowjob /real /hentai ...\n"
-        "/react random → a random one\n"
-        "\n<b>Aim it at someone</b>\n"
-        "• Reply to their message, then send <code>/pat</code>\n"
+        f"🔞 <b>{html.escape(BOT_NAME)}</b> · All commands\n"
+        "\n<b>How to react</b>\n"
+        "/react → pretty list of reactions\n"
+        "/react &lt;name&gt; or just /&lt;name&gt; → send a GIF, e.g. /kiss\n"
+        "/random → any random reaction\n"
+        "• Reply to someone, then send e.g. /pat\n"
         "• Or add a name: <code>/pat @user</code>\n"
         "• No username? Reply to them, or pick their name from Telegram's @ list\n"
         "• Tap 🔁 Another under any GIF for a new one\n"
+        f"\n<b>Sweet / SFW</b>\n{fmt(sfw)}\n"
+        f"\n<b>NSFW anime</b>\n{fmt(nsfw)}\n"
+        f"\n<b>Random pools</b>\n{fmt(pools)}  (/hentai = anime, /real = real couples)\n"
+        f"\n<b>Shortcuts</b>\n{aliases}\n"
         "\n<b>Gender</b>\n"
         "/gender male | female | other | clear\n"
-        "Shows an icon next to your name, picks matching GIFs and fixes who-does-what in the text\n"
+        "Adds an icon to your name, picks matching GIFs and fixes who-does-what in the text\n"
         "\n<b>Games</b>\n"
         "/truth /dare (add @name or reply to aim it)\n"
         "\n<b>Other</b>\n"
         "/sources → which GIF sources are up\n"
-        "/help → this message"
+        "/help → this message\n"
+        "\n✗ = temporarily offline"
     )
 
 
@@ -969,11 +1012,14 @@ async def on_startup(bot: Bot) -> None:
     SEMS.update({p: asyncio.Semaphore(n) for p, n in LIMITS.items()})
     spawn(store_load())
     try:
-        menu = [("react", "list reactions"), ("kiss", "kiss someone"), ("hug", "hug someone"),
-                ("pat", "pat someone"), ("fuck", "nsfw"), ("blowjob", "nsfw"), ("real", "random real couple"),
-                ("hentai", "random anime"), ("truth", "truth question"), ("dare", "dare"),
-                ("gender", "save your gender"), ("help", "all commands")]
-        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in menu],
+        sfw, nsfw, pools = command_groups()
+        menu = [("help", "all commands"), ("react", "list every reaction"), ("random", "random reaction"),
+                ("gender", "save your gender"), ("truth", "truth question"), ("dare", "dare"),
+                ("sources", "which GIF sources are up")]
+        menu += [(n, "SFW gif") for n in sfw]
+        menu += [(n, "NSFW gif") for n in nsfw]
+        menu += [("hentai", "random anime NSFW gif"), ("real", "random real couple gif")]
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in menu[:100]],
                                   scope=BotCommandScopeChat(chat_id=CHAT_ID))
     except TelegramAPIError as e:
         log.warning("could not set command menu: %s", e)
